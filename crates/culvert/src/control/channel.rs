@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::time::{Instant, interval, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -26,7 +26,6 @@ use crate::consts::{
 };
 use crate::control::stream::{ControlMessage, FramedControlStream};
 use crate::core::error::TunnelError;
-use crate::io::stream::{activity_now_ms, heartbeat_timing};
 
 /// Configuration parameters for a signaling session.
 #[derive(Debug, Clone, Copy)]
@@ -450,9 +449,9 @@ impl SignalingChannel {
             sink.active_actors.fetch_sub(1, Ordering::SeqCst);
             sink.actor_exit_notify.notify_waiters();
         }
-        let mut heartbeat = interval(config.heartbeat_interval);
-        let mut last_activity_ms = activity_now_ms();
+        let probe_deadline = sleep(config.heartbeat_interval);
         let idle_deadline = sleep(config.idle_timeout);
+        tokio::pin!(probe_deadline);
         tokio::pin!(idle_deadline);
 
         loop {
@@ -531,8 +530,9 @@ impl SignalingChannel {
                             .await;
                             match flush_res {
                                 Some(Ok(Ok(()))) => {
-                                    last_activity_ms = activity_now_ms();
-                                    idle_deadline.as_mut().reset(Instant::now() + config.idle_timeout);
+                                    let now = Instant::now();
+                                    probe_deadline.as_mut().reset(now + config.heartbeat_interval);
+                                    idle_deadline.as_mut().reset(now + config.idle_timeout);
                                     let _ = cmd.tx.send(Ok(()));
                                 }
                                 Some(Ok(Err(e))) => {
@@ -553,36 +553,33 @@ impl SignalingChannel {
                         }
                     }
                 }
-                _ = heartbeat.tick() => {
-                    let (send_probe, _) = heartbeat_timing(
-                        Some(last_activity_ms),
-                        activity_now_ms(),
-                        config.heartbeat_interval,
-                        config.idle_timeout,
-                    );
-                    if send_probe {
-                        let ping = timeout(frame_timeout, ctrl_stream.send(ControlMessage::Ping))
-                            .cancel_with(&cancel_token)
-                            .await;
-                        match ping {
-                            Some(Ok(Ok(()))) => {}
-                            Some(Ok(Err(e))) => {
-                                debug!("Signaling actor failed to send heartbeat ping: {}", e);
-                                break;
-                            }
-                            Some(Err(_)) => {
-                                warn!("Signaling actor heartbeat ping stalled; closing channel");
-                                break;
-                            }
-                            None => break,
+                _ = &mut probe_deadline => {
+                    let ping = timeout(frame_timeout, ctrl_stream.send(ControlMessage::Ping))
+                        .cancel_with(&cancel_token)
+                        .await;
+                    match ping {
+                        Some(Ok(Ok(()))) => {
+                            probe_deadline
+                                .as_mut()
+                                .reset(Instant::now() + config.heartbeat_interval);
                         }
+                        Some(Ok(Err(e))) => {
+                            debug!("Signaling actor failed to send heartbeat ping: {}", e);
+                            break;
+                        }
+                        Some(Err(_)) => {
+                            warn!("Signaling actor heartbeat ping stalled; closing channel");
+                            break;
+                        }
+                        None => break,
                     }
                 }
                 msg_opt = ctrl_stream.next() => {
                     match msg_opt {
                         Some(Ok(msg)) => {
-                            last_activity_ms = activity_now_ms();
-                            idle_deadline.as_mut().reset(Instant::now() + config.idle_timeout);
+                            let now = Instant::now();
+                            probe_deadline.as_mut().reset(now + config.heartbeat_interval);
+                            idle_deadline.as_mut().reset(now + config.idle_timeout);
                             match msg {
                                 ControlMessage::Ping => {
                                     let pong = timeout(frame_timeout, ctrl_stream.send(ControlMessage::Pong))
@@ -974,5 +971,75 @@ mod tests {
             assert_eq!(got, None);
             cancel.cancel();
         }
+    }
+
+    #[tokio::test]
+    async fn test_signaling_channel_survives_2x_idle_ratio_with_rtt_phase_offset() {
+        let (client_raw, server_raw) = duplex(4096);
+        let cancel = CancellationToken::new();
+
+        // Exact 2:1 ratio matching production defaults (15s heartbeat / 30s idle_timeout).
+        let cfg = SignalingConfig {
+            heartbeat_interval: Duration::from_millis(80),
+            idle_timeout: Duration::from_millis(160),
+        };
+
+        let (_handle, mut client_rx) =
+            SignalingChannel::spawn(client_raw, cfg, cancel.child_token());
+        let mut peer = FramedControlStream::new(server_raw);
+
+        // Simulate initial RegisterAck arriving after 25ms, shifting idle_deadline phase.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        peer.send(ControlMessage::RegisterAck {
+            listen_addr: "127.0.0.1:0".into(),
+            success: true,
+            error_msg: None,
+        })
+        .await
+        .unwrap();
+        let ack = timeout(Duration::from_millis(200), client_rx.recv_msg())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ack, ControlMessage::RegisterAck { .. }));
+
+        // Answer Pings with varying RTTs (including RTT > initial 25ms offset) across >3 idle windows.
+        let rtts = [
+            Duration::from_millis(15),
+            Duration::from_millis(35),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+        ];
+        let mut pings_seen = 0usize;
+        let test_end = Instant::now() + Duration::from_millis(450);
+
+        while Instant::now() < test_end {
+            let remaining = test_end.saturating_duration_since(Instant::now());
+            tokio::select! {
+                biased;
+                ev = client_rx.recv_msg() => {
+                    panic!("signaling channel closed unexpectedly under healthy ping/pong: {ev:?}");
+                }
+                msg = timeout(remaining, peer.next()) => {
+                    match msg {
+                        Ok(Some(Ok(ControlMessage::Ping))) => {
+                            let rtt = rtts[pings_seen % rtts.len()];
+                            pings_seen += 1;
+                            tokio::time::sleep(rtt).await;
+                            peer.send(ControlMessage::Pong).await.unwrap();
+                        }
+                        Ok(other) => panic!("unexpected peer frame: {other:?}"),
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        assert!(
+            pings_seen >= 3,
+            "expected at least 3 heartbeat pings across 450ms, got {pings_seen}"
+        );
+        cancel.cancel();
     }
 }

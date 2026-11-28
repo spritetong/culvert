@@ -50,13 +50,14 @@ A concise, actionable knowledge base of non-obvious bugs, architectural traps, a
 
 - **Problem / Trap**:
   - In `StreamStreamPump::relay_with_heartbeat`, `heartbeat_timer` was originally set to sleep for the entire `heartbeat_interval` (15s). With `idle_timeout` at 30s (2x interval), any initial traffic offset caused the first 15s tick to see `elapsed < 15s` (skipping probe), and the second 30s tick to see `elapsed >= 30s`, triggering an idle timeout before any probe could ever run!
+  - `SignalingChannel::run_actor` hit the same trap with `tokio::time::interval(config.heartbeat_interval)`: `RegisterAck` or `Pong` shifted `idle_deadline` forward by `+RTT` without resetting the fixed `15s` interval grid, skipping the next `15s` `Ping` and leaving only `RTT_prev` before `idle_timeout` (`30s`) fired.
   - Furthermore, on half-closed streams (e.g. client finished sending upload data and issued TCP FIN), `stream.poll_check_alive` returns `Dead` on peek (EOF). Calling `poll_check_alive` unconditionally on every heartbeat killed the reverse downloading direction prematurely.
 - **Solution**:
-  - Decouple the timer tick rate from `heartbeat_interval`: poll `heartbeat_timer` on a high-frequency sub-second interval (`min(heartbeat_interval / 2, 500ms)`).
+  - Decouple the timer tick rate from `heartbeat_interval`: poll `heartbeat_timer` on a high-frequency sub-second interval (`min(heartbeat_interval / 2, 500ms)`), or in `SignalingChannel::run_actor` maintain a dedicated `probe_deadline` `Sleep` that resets to `Instant::now() + heartbeat_interval` alongside `idle_deadline` (and on `Ping` send) so probes never skip due to RTT phase drift.
   - Probe streams before evaluating idle expiration, giving `poll_send_ping` the opportunity to verify underlying transport liveness and refresh `last_activity_ms` when the connection is healthy.
   - Gate liveness checks and ping probes with direction completion (`!a_to_b.read_done` and `!b_to_a.read_done`) so clean EOF in one direction never aborts the opposite direction.
 - **References**:
-  - Implementation: [pump.rs](file:///d:/githome/spritetong/@github/culvert/crates/culvert/src/io/pump.rs#L200-L260)
+  - Implementation: [pump.rs](file:///d:/githome/spritetong/@github/culvert/crates/culvert/src/io/pump.rs#L200-L260), [channel.rs](file:///d:/githome/spritetong/@github/culvert/crates/culvert/src/control/channel.rs#L450-L600)
 
 ### 1.5 Idle Pool Expiry Must Follow the Activity Clock, Not Enqueue Time
 
