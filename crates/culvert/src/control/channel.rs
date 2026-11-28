@@ -628,6 +628,10 @@ impl SignalingChannel {
                 }
             }
         }
+
+        // Send a clean transport-level FIN/Close frame so the peer observes EOF promptly
+        // without waiting for an idle/keepalive timeout.
+        let _ = timeout(Duration::from_millis(200), ctrl_stream.close()).await;
     }
 }
 

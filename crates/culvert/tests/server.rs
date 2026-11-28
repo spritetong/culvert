@@ -375,6 +375,7 @@ async fn grace_reattach_does_not_lose_slot_cleanup_notification() {
         let (s, _c) = duplex(256);
         let payload = ReattachPayload {
             ctrl_stream: Box::new(FramedControlStream::new(Box::new(s))),
+            tunnel_id: None,
         };
         hub_c
             .try_reattach_grace_listener(L4Protocol::Tcp, addr, payload, &cancel_c)
@@ -410,6 +411,7 @@ async fn grace_reattach_does_not_lose_slot_cleanup_notification() {
             let (s, _c) = duplex(256);
             let payload = ReattachPayload {
                 ctrl_stream: Box::new(FramedControlStream::new(Box::new(s))),
+                tunnel_id: None,
             };
             hub_r
                 .try_reattach_grace_listener(L4Protocol::Tcp, addr, payload, &cancel_r)
@@ -442,6 +444,7 @@ async fn grace_slot_replacement_does_not_remove_new_registration() {
     let (s, _peer) = duplex(256);
     let payload = ReattachPayload {
         ctrl_stream: Box::new(FramedControlStream::new(Box::new(s))),
+        tunnel_id: None,
     };
     hub.try_reattach_grace_listener(L4Protocol::Tcp, addr, payload, &CancellationToken::new())
         .await
@@ -978,4 +981,174 @@ async fn cancelled_request_after_wire_commit_keeps_pending_session_until_cleanup
     }
 
     cancel.cancel();
+}
+
+#[tokio::test]
+async fn grace_reattach_migrates_tunnel_id_and_routes_new_pool_idle_streams() {
+    use culvert::config::model::{AppConfig, EndpointConfig, ServerConfig, TunnelMode};
+    use culvert::control::{ControlMessage, FramedControlStream};
+    use culvert::dialer::endpoint::EndpointContext;
+    use culvert::transport::ws::WsTransportDriver;
+    use culvert::transport::{TransportConnector, TransportRegistry};
+    use culvert::tunnel::reverse::{ReverseClientConfig, ReverseClientRunner};
+    use futures_util::{SinkExt, StreamExt};
+
+    let probe_echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_port = probe_echo.local_addr().unwrap().port();
+    probe_echo.set_nonblocking(true).unwrap();
+    let echo_listener = tokio::net::TcpListener::from_std(probe_echo).unwrap();
+
+    let echo_cancel = CancellationToken::new();
+    let echo_tok = echo_cancel.clone();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = echo_tok.cancelled() => break,
+                res = echo_listener.accept() => {
+                    let Ok((mut s, _)) = res else { continue };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 256];
+                        if let Ok(n) = s.read(&mut buf).await && n > 0 {
+                            let _ = s.write_all(&buf[..n]).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let srv_port = {
+        let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        p.local_addr().unwrap().port()
+    };
+    let rev_listen_port = {
+        let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        p.local_addr().unwrap().port()
+    };
+    let rev_listen_addr = format!("127.0.0.1:{rev_listen_port}");
+
+    let hub = Arc::new(ReverseSessionHub::new());
+    let srv_cancel = CancellationToken::new();
+    let mut registry = TransportRegistry::new();
+    registry.register(WsTransportDriver);
+    let registry = Arc::new(registry);
+
+    let server_task = {
+        let srv_cfg = ServerConfig {
+            listen: vec![format!("ws://127.0.0.1:{srv_port}/tunnel")],
+            token: Some("tok".to_string()),
+            ..Default::default()
+        };
+        let runner = ServerRunner::new(srv_cfg, Arc::clone(&registry), Arc::clone(&hub));
+        let tok = srv_cancel.clone();
+        tokio::spawn(async move { runner.run(tok).await })
+    };
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Client generation 1 registers with `tid-old` and then disconnects cleanly.
+    let ep_cfg = EndpointConfig::Simple(format!("ws://127.0.0.1:{srv_port}/tunnel"));
+    let ep_ctx = EndpointContext::build(&ep_cfg, &AppConfig::default()).unwrap();
+    let conn1: Arc<dyn TransportConnector> = Arc::from(
+        registry
+            .create_connector(&ep_ctx, Some("tok"), TunnelMode::Reverse)
+            .unwrap(),
+    );
+    let ctrl_ch1 = conn1
+        .connect(
+            &culvert::transport::TargetAddr::Domain("control".to_string(), 0),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut ctrl1 = FramedControlStream::new(ctrl_ch1.into_stream().unwrap());
+    ctrl1
+        .send(ControlMessage::RegisterReverse {
+            listen_addr: rev_listen_addr.clone(),
+            target_addr: format!("127.0.0.1:{echo_port}"),
+            pool_size: Some(1),
+            protocol: L4Protocol::Tcp,
+            tunnel_id: Some("tid-old".to_string()),
+        })
+        .await
+        .unwrap();
+    let ack1 = ctrl1.next().await.unwrap().unwrap();
+    assert!(matches!(
+        ack1,
+        ControlMessage::RegisterAck { success: true, .. }
+    ));
+    assert!(
+        hub.lookup_idle_coordinator(Some("tid-old"), L4Protocol::Tcp, None)
+            .is_some()
+    );
+
+    // Drop generation 1 control stream -> server enters 10s grace period.
+    drop(ctrl1);
+    let grace_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hub.grace_listener_count() == 0 {
+        assert!(tokio::time::Instant::now() < grace_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Client generation 2 restarts without fixed UUID (`tid-new`) within grace period.
+    let conn2: Arc<dyn TransportConnector> = Arc::from(
+        registry
+            .create_connector(&ep_ctx, Some("tok"), TunnelMode::Reverse)
+            .unwrap(),
+    );
+    let runner2 = ReverseClientRunner::new(
+        ReverseClientConfig {
+            listen_addr: rev_listen_addr.clone(),
+            target_addr: format!("127.0.0.1:{echo_port}"),
+            protocol: L4Protocol::Tcp,
+            pool_size: Some(2),
+            tunnel_id: Some("tid-new".to_string()),
+            heartbeat_interval: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(15),
+            relay_idle_timeout: Duration::from_secs(15),
+            drain_timeout: Duration::from_secs(1),
+        },
+        conn2,
+    );
+    let client2_cancel = CancellationToken::new();
+    let client2_tok = client2_cancel.clone();
+    let client2_task = tokio::spawn(async move { runner2.run(client2_tok).await });
+
+    // `tid-new` must be migrated into the preserved coordinator promptly (well under 10s).
+    let migrate_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hub
+        .lookup_idle_coordinator(Some("tid-new"), L4Protocol::Tcp, None)
+        .is_none()
+    {
+        assert!(
+            tokio::time::Instant::now() < migrate_deadline,
+            "grace reattach must migrate tunnel_id to tid-new promptly"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        hub.lookup_idle_coordinator(Some("tid-old"), L4Protocol::Tcp, None)
+            .is_none(),
+        "stale tid-old coordinator entry must be removed after migration"
+    );
+
+    // Wait briefly for a pre-warmed pool_idle stream with `tid-new` to settle, then relay traffic.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut visitor = tokio::net::TcpStream::connect(&rev_listen_addr)
+        .await
+        .unwrap();
+    visitor.write_all(b"migrated-ok").await.unwrap();
+    let mut buf = [0u8; 11];
+    tokio::time::timeout(Duration::from_secs(3), visitor.read_exact(&mut buf))
+        .await
+        .expect("visitor echo timeout")
+        .unwrap();
+    assert_eq!(&buf, b"migrated-ok");
+
+    client2_cancel.cancel();
+    let _ = client2_task.await;
+    srv_cancel.cancel();
+    let _ = server_task.await;
+    echo_cancel.cancel();
+    let _ = echo_task.await;
 }
