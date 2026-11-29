@@ -245,7 +245,47 @@ impl H3Connector {
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or(TunnelError::ConnectTimeout(connect_timeout)))
+        let err = last_err.unwrap_or(TunnelError::ConnectTimeout(connect_timeout));
+        self.rotate_udp_socket_on_dial_failure();
+        Err(err)
+    }
+
+    /// Rebinds `quinn_endpoint` to a fresh ephemeral UDP socket after a dial failure
+    /// when no cached session is alive, escaping stale NAT pinholes or 4-tuple UDP blocks.
+    fn rotate_udp_socket_on_dial_failure(&self) {
+        let has_alive_h3 = self
+            .cached_h3_session
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.is_alive());
+        let has_alive_quic = self
+            .cached_quic_session
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.is_alive());
+        if has_alive_h3 || has_alive_quic {
+            return;
+        }
+
+        let old_port = self.quinn_endpoint.local_addr().ok().map(|a| a.port());
+        match crate::platform::create_dual_stack_udp_socket(0) {
+            Ok(socket) => match self.quinn_endpoint.rebind(socket) {
+                Ok(()) => {
+                    let new_port = self.quinn_endpoint.local_addr().ok().map(|a| a.port());
+                    debug!(
+                        old_port = ?old_port,
+                        new_port = ?new_port,
+                        "Rotated local QUIC UDP socket after dial failure"
+                    );
+                }
+                Err(err) => {
+                    debug!(error = %err, "Failed to rebind QUIC UDP socket after dial failure");
+                }
+            },
+            Err(err) => {
+                debug!(error = %err, "Failed to allocate replacement QUIC UDP socket");
+            }
+        }
     }
 
     /// Establishes and caches the H3 client session with single-flight gating and a persistent anchor SendRequest.
@@ -1106,6 +1146,84 @@ pub(super) mod tests {
 
         stop_slow.notify_waiters();
         drop((fast_1, fast_2));
+        server_task.abort();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_quic_dial_failure_rotates_local_udp_port() {
+        use crate::config::model::{AppConfig, DialerConfig, EndpointConfig, TlsConfig};
+        use std::time::Duration;
+
+        // Hold an unbound-reply UDP socket so QUIC Initial packets time out cleanly.
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        let ep_cfg = EndpointConfig::Detailed {
+            url: format!("quic://{blackhole_addr}/tunnel"),
+            dns: None,
+            dialer: Some(DialerConfig {
+                connect_timeout: Some(Duration::from_millis(60)),
+                ..Default::default()
+            }),
+            tls: Some(TlsConfig {
+                insecure: Some(true),
+                server_name: Some("localhost".to_string()),
+                ..Default::default()
+            }),
+            http_headers: None,
+        };
+        let ctx = EndpointContext::build(&ep_cfg, &AppConfig::default()).unwrap();
+        let connector = H3Connector::new(&ctx, "tok", TunnelMode::Reverse).unwrap();
+
+        let port_before = connector.quinn_endpoint.local_addr().unwrap().port();
+        let res = connector.dial_quic_connection().await;
+        assert!(
+            matches!(res, Err(TunnelError::ConnectTimeout(_))),
+            "expected dial to time out, got {res:?}"
+        );
+        let port_after = connector.quinn_endpoint.local_addr().unwrap().port();
+        assert_ne!(
+            port_after, port_before,
+            "local UDP port must rotate after QUIC dial failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_quic_dial_failure_does_not_rebind_when_session_is_alive() {
+        use crate::config::model::{AppConfig, EndpointConfig, TlsConfig};
+
+        let (server_ep, server_addr) = build_test_quic_server_endpoint(ALPN_QUIC.as_bytes(), None);
+        let server_task = tokio::spawn(async move {
+            let _conn = server_ep.accept().await.unwrap().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        });
+
+        let ep_cfg = EndpointConfig::Detailed {
+            url: format!("quic://{server_addr}/tunnel"),
+            dns: None,
+            dialer: None,
+            tls: Some(TlsConfig {
+                insecure: Some(true),
+                server_name: Some("localhost".to_string()),
+                ..Default::default()
+            }),
+            http_headers: None,
+        };
+        let ctx = EndpointContext::build(&ep_cfg, &AppConfig::default()).unwrap();
+        let connector = H3Connector::new(&ctx, "tok", TunnelMode::Reverse).unwrap();
+
+        let session = connector.get_or_connect_quic_raw().await.unwrap();
+        assert!(session.is_alive());
+        let port_before = connector.quinn_endpoint.local_addr().unwrap().port();
+
+        connector.rotate_udp_socket_on_dial_failure();
+        let port_after = connector.quinn_endpoint.local_addr().unwrap().port();
+        assert_eq!(
+            port_after, port_before,
+            "active QUIC endpoint must not rebind while a cached session is alive"
+        );
+
         server_task.abort();
         let _ = server_task.await;
     }
