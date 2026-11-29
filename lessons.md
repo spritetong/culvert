@@ -516,7 +516,7 @@ A concise, actionable knowledge base of non-obvious bugs, architectural traps, a
   2. The second file is partially written or locked by the OS writer (causing parse errors).
 - **Symptom**: During routine certificate renewal, transient TLS handshake failures occur for active visitors, or error logs flood with "invalid PEM".
 - **Solution**:
-  - Implement an asynchronous Tokio debouncing loop: any write/create/modify event on watched files resets a quiet-period deadline (default 1000ms). Reload triggers only after the quiet window elapses without further events.
+  - Implement an asynchronous Tokio debouncing loop: any create/modify/remove event on watched files resets a quiet-period deadline (default 1000ms). Ignore non-mutating `notify::EventKind::Access(_)` events (such as Linux `inotify` `Access(Open(Any))`); otherwise opening the certificate file during reload immediately emits another `Open` event and locks the watcher into a 1-second infinite self-reload loop. Reload triggers only after the quiet window elapses without further events.
   - Execute two-phase staging and validation: parse PEM syntax, verify root stores, and strictly assert key-pair correspondence via `certified_key.keys_match()`.
   - If any check fails, abort the reload, log an actionable warning, and keep the currently active valid certificate in memory untouched. Corrupt or partial writes on disk never disrupt live traffic.
 - **References**:
