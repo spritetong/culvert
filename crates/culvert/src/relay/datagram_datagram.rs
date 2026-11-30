@@ -11,12 +11,12 @@ use crate::core::state::CloseReason;
 use crate::io::channel::{Datagram, DatagramIo};
 use crate::relay::datagram_queue::{DATAGRAM_BATCH_SIZE, DatagramQueue};
 use crate::relay::duplex::RelayCounters;
+use futures_util::FutureExt;
+use reusable_future::ReusableFutureRef;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::time::Sleep;
 
 /// Batched bidirectional datagram relay implementing `ActiveStage`.
 pub struct DatagramDatagramRelay {
@@ -31,7 +31,7 @@ pub struct DatagramDatagramRelay {
     idle_timeout: Duration,
     tick_interval: Duration,
     last_activity: Instant,
-    idle_timer: Pin<Box<Sleep>>,
+    idle_timer: ReusableFutureRef<'static, ()>,
     counters: Option<Arc<RelayCounters>>,
 }
 
@@ -58,7 +58,7 @@ impl DatagramDatagramRelay {
             idle_timeout,
             tick_interval,
             last_activity: Instant::now(),
-            idle_timer: Box::pin(tokio::time::sleep(tick_interval)),
+            idle_timer: ReusableFutureRef::default(),
             counters: None,
         }
     }
@@ -181,15 +181,18 @@ impl ActiveStage for DatagramDatagramRelay {
             return res;
         }
 
-        if self.idle_timer.as_mut().poll(cx).is_ready() {
+        if self.idle_timer.is_empty() {
+            self.idle_timer
+                .set(|| tokio::time::sleep(self.tick_interval));
+        }
+        if self.idle_timer.poll_unpin(cx).is_ready() {
             if !self.has_pending_outbound() && self.last_activity.elapsed() >= self.idle_timeout {
                 self.sync_counters();
                 return Poll::Ready(Ok(()));
             }
             self.idle_timer
-                .as_mut()
-                .reset(tokio::time::Instant::now() + self.tick_interval);
-            let _ = self.idle_timer.as_mut().poll(cx);
+                .set(|| tokio::time::sleep(self.tick_interval));
+            let _ = self.idle_timer.poll_unpin(cx);
         }
 
         Poll::Pending

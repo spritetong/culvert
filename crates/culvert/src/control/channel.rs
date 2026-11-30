@@ -297,14 +297,18 @@ impl SignalingReceiver {
                 return self.rx.try_recv().ok();
             }
 
-            tokio::select! {
-                biased;
-                maybe_res = self.rx.recv() => {
-                    return maybe_res;
+            if let Some(res) = poll_fn(|cx| {
+                if let std::task::Poll::Ready(maybe_res) = self.rx.poll_recv(cx) {
+                    return std::task::Poll::Ready(Some(maybe_res));
                 }
-                () = &mut notified => {
-                    continue;
+                if std::future::Future::poll(notified.as_mut(), cx).is_ready() {
+                    return std::task::Poll::Ready(None);
                 }
+                std::task::Poll::Pending
+            })
+            .await
+            {
+                return res;
             }
         }
     }

@@ -121,35 +121,49 @@ impl CertFileWatcher {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let cancel_task = cancel.clone();
             handle.spawn(async move {
-                let mut deadline: Option<tokio::time::Instant> = None;
+                use futures_util::FutureExt;
+                use reusable_future::{Poll, ReusableFutureRef, poll_fn};
 
-                loop {
-                    tokio::select! {
-                        biased;
+                let cancelled = cancel_task.cancelled_owned();
+                tokio::pin!(cancelled);
+                let mut debounce_sleep: ReusableFutureRef<'static, ()> =
+                    ReusableFutureRef::default();
+                let mut rx_open = true;
 
-                        _ = cancel_task.cancelled() => {
+                while poll_fn(|cx| {
+                    loop {
+                        if cancelled.as_mut().poll(cx).is_ready() {
                             debug!("Certificate watcher task received cancellation; exiting");
-                            break;
+                            return Poll::Ready(false);
                         }
-
-                        Some(()) = rx.recv() => {
-                            // Reset or set debounce deadline to (now + debounce_interval)
-                            let new_deadline = tokio::time::Instant::now() + debounce_interval;
-                            deadline = Some(new_deadline);
-                            debug!("Certificate change event received; debounce timer reset to {:?}", debounce_interval);
-                        }
-
-                        _ = async {
-                            match deadline {
-                                Some(d) => tokio::time::sleep_until(d).await,
-                                None => std::future::pending().await,
+                        if rx_open {
+                            match rx.poll_recv(cx) {
+                                Poll::Ready(Some(())) => {
+                                    // Reset or set debounce deadline to (now + debounce_interval)
+                                    let new_deadline =
+                                        tokio::time::Instant::now() + debounce_interval;
+                                    debounce_sleep
+                                        .set(|| tokio::time::sleep_until(new_deadline));
+                                    debug!(
+                                        "Certificate change event received; debounce timer reset to {:?}",
+                                        debounce_interval
+                                    );
+                                    continue;
+                                }
+                                Poll::Ready(None) => rx_open = false,
+                                Poll::Pending => {}
                             }
-                        } => {
-                            deadline = None;
-                            info!("Debounce window elapsed; triggering certificate reload");
-                            on_reload().await;
                         }
+                        if debounce_sleep.poll_unpin(cx).is_ready() {
+                            return Poll::Ready(true);
+                        }
+                        return Poll::Pending;
                     }
+                })
+                .await
+                {
+                    info!("Debounce window elapsed; triggering certificate reload");
+                    on_reload().await;
                 }
             });
         }

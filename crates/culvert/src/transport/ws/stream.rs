@@ -10,6 +10,8 @@ use fastwebsockets::{
     Frame, OpCode, Payload, Role, WebSocketError, WebSocketRead, WebSocketWrite,
     after_handshake_split,
 };
+use futures_util::FutureExt;
+use reusable_future::ReusableFutureRef;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::core::stream::{BoxFuture, HeartbeatStatus, StreamActivity, StreamCaps, TunnelStream};
+use crate::core::stream::{HeartbeatStatus, StreamActivity, StreamCaps, TunnelStream};
 
 /// Activity clock for a WebSocket stream, shared between the read and write halves.
 ///
@@ -85,11 +87,11 @@ type WsReadResult = (
     Vec<Frame<'static>>,
     Result<WsReadOutcome, WebSocketError>,
 );
-type WsReadFuture = BoxFuture<'static, WsReadResult>;
+type WsWriteResult = (WebSocketWrite<DynWrite>, Result<(), WebSocketError>);
 
 enum ReadState {
     Idle(WebSocketRead<DynRead>),
-    Reading(WsReadFuture),
+    Reading,
     Buffered {
         rx: WebSocketRead<DynRead>,
         payload: Bytes,
@@ -101,11 +103,8 @@ enum ReadState {
 
 enum WriteState {
     Idle(WebSocketWrite<DynWrite>),
-    Writing {
-        fut: BoxFuture<'static, (WebSocketWrite<DynWrite>, Result<(), WebSocketError>)>,
-        written_len: usize,
-    },
-    WritingControl(BoxFuture<'static, (WebSocketWrite<DynWrite>, Result<(), WebSocketError>)>),
+    Writing { written_len: usize },
+    WritingControl,
     Failed,
 }
 
@@ -117,8 +116,10 @@ const MAX_CONTROL_QUEUE: usize = crate::consts::WS_MAX_CONTROL_QUEUE;
 
 pub struct WsTunnelStream {
     read_state: ReadState,
+    read_slot: ReusableFutureRef<'static, WsReadResult>,
     fragment_opcode: Option<OpCode>,
     write_state: WriteState,
+    write_slot: ReusableFutureRef<'static, WsWriteResult>,
     control_queue: std::collections::VecDeque<Frame<'static>>,
     liveness: Arc<WsLivenessTracker>,
     peer_closed: bool,
@@ -146,8 +147,10 @@ impl WsTunnelStream {
 
         Self {
             read_state: ReadState::Idle(rx),
+            read_slot: ReusableFutureRef::default(),
             fragment_opcode: None,
             write_state: WriteState::Idle(tx),
+            write_slot: ReusableFutureRef::default(),
             control_queue: std::collections::VecDeque::new(),
             liveness: Arc::new(WsLivenessTracker::new()),
             peer_closed: false,
@@ -162,37 +165,83 @@ impl WsTunnelStream {
         Arc::clone(&self.liveness)
     }
 
+    fn start_write_frame(
+        &mut self,
+        mut tx: WebSocketWrite<DynWrite>,
+        frame: Frame<'static>,
+        next_state: WriteState,
+    ) {
+        self.write_slot.set(move || async move {
+            let res = tx.write_frame(frame).await;
+            (tx, res)
+        });
+        self.write_state = next_state;
+    }
+
+    fn poll_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<usize>>> {
+        match std::mem::replace(&mut self.write_state, WriteState::Failed) {
+            WriteState::Writing { written_len } => match self.write_slot.poll_unpin(cx) {
+                Poll::Pending => {
+                    self.write_state = WriteState::Writing { written_len };
+                    Poll::Pending
+                }
+                Poll::Ready((tx, Ok(()))) => {
+                    self.write_state = WriteState::Idle(tx);
+                    if self.fin_queued {
+                        self.fin_sent = true;
+                    }
+                    Poll::Ready(Ok(Some(written_len)))
+                }
+                Poll::Ready((_tx, Err(e))) => {
+                    self.write_state = WriteState::Failed;
+                    Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)))
+                }
+            },
+            WriteState::WritingControl => match self.write_slot.poll_unpin(cx) {
+                Poll::Pending => {
+                    self.write_state = WriteState::WritingControl;
+                    Poll::Pending
+                }
+                Poll::Ready((tx, Ok(()))) => {
+                    self.write_state = WriteState::Idle(tx);
+                    Poll::Ready(Ok(None))
+                }
+                Poll::Ready((_tx, Err(e))) => {
+                    self.write_state = WriteState::Failed;
+                    Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)))
+                }
+            },
+            other => {
+                self.write_state = other;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "WebSocket write half in failed state",
+                )))
+            }
+        }
+    }
+
     /// Drives pending obligated control frames (Pong/Close) out to the underlying writer.
     fn poll_flush_control(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             match std::mem::replace(&mut self.write_state, WriteState::Failed) {
-                WriteState::Idle(mut tx) => {
+                WriteState::Idle(tx) => {
                     if let Some(frame) = self.control_queue.pop_front() {
-                        let fut = Box::pin(async move {
-                            let res = tx.write_frame(frame).await;
-                            (tx, res)
-                        });
-                        self.write_state = WriteState::WritingControl(fut);
+                        self.start_write_frame(tx, frame, WriteState::WritingControl);
                         continue;
                     } else {
                         self.write_state = WriteState::Idle(tx);
                         return Poll::Ready(Ok(()));
                     }
                 }
-                WriteState::WritingControl(mut fut) => match fut.as_mut().poll(cx) {
-                    Poll::Ready((tx, Ok(()))) => {
-                        self.write_state = WriteState::Idle(tx);
-                        continue;
+                WriteState::WritingControl => {
+                    self.write_state = WriteState::WritingControl;
+                    match self.poll_pending_write(cx) {
+                        Poll::Ready(Ok(_)) => continue,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
                     }
-                    Poll::Ready((_tx, Err(e))) => {
-                        self.write_state = WriteState::Failed;
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
-                    }
-                    Poll::Pending => {
-                        self.write_state = WriteState::WritingControl(fut);
-                        return Poll::Pending;
-                    }
-                },
+                }
                 other => {
                     self.write_state = other;
                     return Poll::Ready(Ok(()));
@@ -239,7 +288,7 @@ impl WsTunnelStream {
                 ReadState::Idle(mut rx) => {
                     let liveness = Arc::clone(&self.liveness);
                     let mut fragment_opcode = self.fragment_opcode;
-                    let fut = Box::pin(async move {
+                    self.read_slot.set(move || async move {
                         let mut obligated = Vec::new();
                         let mut budget = 32usize;
                         let payload_to_bytes = |payload: Payload<'_>| match payload {
@@ -341,11 +390,11 @@ impl WsTunnelStream {
                         };
                         (rx, fragment_opcode, obligated, res)
                     });
-                    self.read_state = ReadState::Reading(fut);
+                    self.read_state = ReadState::Reading;
                 }
-                ReadState::Reading(mut fut) => match fut.as_mut().poll(cx) {
+                ReadState::Reading => match self.read_slot.poll_unpin(cx) {
                     Poll::Pending => {
-                        self.read_state = ReadState::Reading(fut);
+                        self.read_state = ReadState::Reading;
                         return Poll::Pending;
                     }
                     Poll::Ready((
@@ -486,63 +535,32 @@ impl WsTunnelStream {
         }
 
         match std::mem::replace(&mut self.write_state, WriteState::Failed) {
-            WriteState::Idle(mut tx) => {
+            WriteState::Idle(tx) => {
                 self.liveness.record_tx();
                 let payload = make_payload();
-                let mut fut = Box::pin(async move {
-                    let res = tx.write_frame(Frame::binary(payload)).await;
-                    (tx, res)
-                });
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready((tx, Ok(()))) => {
-                        self.write_state = WriteState::Idle(tx);
-                        Poll::Ready(Ok(len))
-                    }
-                    Poll::Ready((_tx, Err(e))) => {
-                        self.write_state = WriteState::Failed;
-                        Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)))
-                    }
-                    Poll::Pending => {
-                        self.write_state = WriteState::Writing {
-                            fut,
-                            written_len: len,
-                        };
+                self.start_write_frame(
+                    tx,
+                    Frame::binary(payload),
+                    WriteState::Writing { written_len: len },
+                );
+                self.poll_pending_write(cx).map_ok(|opt| opt.unwrap_or(len))
+            }
+            WriteState::Writing { written_len } => {
+                self.write_state = WriteState::Writing { written_len };
+                self.poll_pending_write(cx)
+                    .map_ok(|opt| opt.unwrap_or(written_len))
+            }
+            WriteState::WritingControl => {
+                self.write_state = WriteState::WritingControl;
+                match self.poll_pending_write(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(_)) => {
+                        cx.waker().wake_by_ref();
                         Poll::Pending
                     }
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                 }
             }
-            WriteState::Writing {
-                mut fut,
-                written_len,
-            } => match fut.as_mut().poll(cx) {
-                Poll::Pending => {
-                    self.write_state = WriteState::Writing { fut, written_len };
-                    Poll::Pending
-                }
-                Poll::Ready((tx, Ok(()))) => {
-                    self.write_state = WriteState::Idle(tx);
-                    Poll::Ready(Ok(written_len))
-                }
-                Poll::Ready((_tx, Err(e))) => {
-                    self.write_state = WriteState::Failed;
-                    Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)))
-                }
-            },
-            WriteState::WritingControl(mut fut) => match fut.as_mut().poll(cx) {
-                Poll::Pending => {
-                    self.write_state = WriteState::WritingControl(fut);
-                    Poll::Pending
-                }
-                Poll::Ready((tx, Ok(()))) => {
-                    self.write_state = WriteState::Idle(tx);
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Poll::Ready((_tx, Err(e))) => {
-                    self.write_state = WriteState::Failed;
-                    Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)))
-                }
-            },
             WriteState::Failed => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "WebSocket write half in failed state",
@@ -572,40 +590,14 @@ impl AsyncWrite for WsTunnelStream {
                     self.write_state = WriteState::Idle(tx);
                     return Poll::Ready(Ok(()));
                 }
-                WriteState::Writing {
-                    mut fut,
-                    written_len,
-                } => match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.write_state = WriteState::Writing { fut, written_len };
-                        return Poll::Pending;
+                state @ (WriteState::Writing { .. } | WriteState::WritingControl) => {
+                    self.write_state = state;
+                    match self.poll_pending_write(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(_)) => continue,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     }
-                    Poll::Ready((tx, Ok(()))) => {
-                        self.write_state = WriteState::Idle(tx);
-                        if self.fin_queued {
-                            self.fin_sent = true;
-                        }
-                        continue;
-                    }
-                    Poll::Ready((_tx, Err(e))) => {
-                        self.write_state = WriteState::Failed;
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
-                    }
-                },
-                WriteState::WritingControl(mut fut) => match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.write_state = WriteState::WritingControl(fut);
-                        return Poll::Pending;
-                    }
-                    Poll::Ready((tx, Ok(()))) => {
-                        self.write_state = WriteState::Idle(tx);
-                        continue;
-                    }
-                    Poll::Ready((_tx, Err(e))) => {
-                        self.write_state = WriteState::Failed;
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
-                    }
-                },
+                }
                 WriteState::Failed => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -627,57 +619,25 @@ impl AsyncWrite for WsTunnelStream {
         }
         loop {
             match std::mem::replace(&mut self.write_state, WriteState::Failed) {
-                WriteState::Idle(mut tx) => {
+                WriteState::Idle(tx) => {
                     // Send 0-length binary frame as in-band logical FIN, supporting true half-close
-                    let fut = Box::pin(async move {
-                        let res = tx
-                            .write_frame(Frame::binary(Payload::Owned(Vec::new())))
-                            .await;
-                        (tx, res)
-                    });
-                    self.write_state = WriteState::Writing {
-                        fut,
-                        written_len: 0,
-                    };
+                    self.start_write_frame(
+                        tx,
+                        Frame::binary(Payload::Owned(Vec::new())),
+                        WriteState::Writing { written_len: 0 },
+                    );
                     self.fin_queued = true;
                     continue;
                 }
-                WriteState::Writing {
-                    mut fut,
-                    written_len,
-                } => match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.write_state = WriteState::Writing { fut, written_len };
-                        return Poll::Pending;
+                state @ (WriteState::Writing { .. } | WriteState::WritingControl) => {
+                    self.write_state = state;
+                    match self.poll_pending_write(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(Some(_))) if self.fin_sent => return Poll::Ready(Ok(())),
+                        Poll::Ready(Ok(_)) => continue,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     }
-                    Poll::Ready((tx, Ok(()))) => {
-                        self.write_state = WriteState::Idle(tx);
-                        if self.fin_queued {
-                            self.fin_sent = true;
-                            return Poll::Ready(Ok(()));
-                        }
-                        // Data frame completed; loop to Idle to send logical FIN frame
-                        continue;
-                    }
-                    Poll::Ready((_tx, Err(e))) => {
-                        self.write_state = WriteState::Failed;
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
-                    }
-                },
-                WriteState::WritingControl(mut fut) => match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.write_state = WriteState::WritingControl(fut);
-                        return Poll::Pending;
-                    }
-                    Poll::Ready((tx, Ok(()))) => {
-                        self.write_state = WriteState::Idle(tx);
-                        continue;
-                    }
-                    Poll::Ready((_tx, Err(e))) => {
-                        self.write_state = WriteState::Failed;
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
-                    }
-                },
+                }
                 WriteState::Failed => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -720,66 +680,24 @@ impl TunnelStream for WsTunnelStream {
         }
         loop {
             match std::mem::replace(&mut self.write_state, WriteState::Failed) {
-                WriteState::Idle(mut tx) => {
+                WriteState::Idle(tx) => {
                     // A probe is not outbound data: deliberately not recorded as TX,
                     // otherwise a dead peer could keep the activity clock fresh forever.
-                    let mut fut = Box::pin(async move {
-                        let res = tx
-                            .write_frame(Frame::new(
-                                true,
-                                OpCode::Ping,
-                                None,
-                                Payload::Borrowed(&[]),
-                            ))
-                            .await;
-                        (tx, res)
-                    });
-                    match fut.as_mut().poll(cx) {
-                        Poll::Ready((tx, Ok(()))) => {
-                            self.write_state = WriteState::Idle(tx);
-                            return Poll::Ready(Ok(()));
-                        }
-                        Poll::Ready((_tx, Err(e))) => {
-                            self.write_state = WriteState::Failed;
-                            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
-                        }
-                        Poll::Pending => {
-                            self.write_state = WriteState::WritingControl(fut);
-                            return Poll::Pending;
-                        }
+                    self.start_write_frame(
+                        tx,
+                        Frame::new(true, OpCode::Ping, None, Payload::Borrowed(&[])),
+                        WriteState::WritingControl,
+                    );
+                    return self.poll_pending_write(cx).map_ok(|_| ());
+                }
+                state @ (WriteState::Writing { .. } | WriteState::WritingControl) => {
+                    self.write_state = state;
+                    match self.poll_pending_write(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(_)) => continue,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     }
                 }
-                WriteState::Writing {
-                    mut fut,
-                    written_len,
-                } => match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.write_state = WriteState::Writing { fut, written_len };
-                        return Poll::Pending;
-                    }
-                    Poll::Ready((tx, Ok(()))) => {
-                        self.write_state = WriteState::Idle(tx);
-                        continue;
-                    }
-                    Poll::Ready((_tx, Err(e))) => {
-                        self.write_state = WriteState::Failed;
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
-                    }
-                },
-                WriteState::WritingControl(mut fut) => match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.write_state = WriteState::WritingControl(fut);
-                        return Poll::Pending;
-                    }
-                    Poll::Ready((tx, Ok(()))) => {
-                        self.write_state = WriteState::Idle(tx);
-                        continue;
-                    }
-                    Poll::Ready((_tx, Err(e))) => {
-                        self.write_state = WriteState::Failed;
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
-                    }
-                },
                 WriteState::Failed => {
                     self.write_state = WriteState::Failed;
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "failed")));
@@ -956,14 +874,14 @@ mod tests {
         if let WriteState::Idle(mut tx) =
             std::mem::replace(&mut server.write_state, WriteState::Failed)
         {
-            let fut = Box::pin(async move {
+            server.write_slot.set(move || async move {
                 let _ = gate_rx.await;
                 let res = tx
                     .write_frame(Frame::pong(Payload::Owned(b"pong_delayed".to_vec())))
                     .await;
                 (tx, res)
             });
-            server.write_state = WriteState::WritingControl(fut);
+            server.write_state = WriteState::WritingControl;
         } else {
             panic!("Expected server write_state to be Idle");
         }
@@ -1011,10 +929,8 @@ mod tests {
                 .control_queue
                 .push_back(Frame::pong(Payload::Owned(vec![])));
         }
-        server.write_state = WriteState::Writing {
-            fut: Box::pin(std::future::pending()),
-            written_len: 0,
-        };
+        server.write_slot.set(std::future::pending);
+        server.write_state = WriteState::Writing { written_len: 0 };
 
         // Client sends a Ping frame (which makes the server enqueue an optional
         // echo Pong) followed by a data frame so server's read completes its loop.
@@ -1209,7 +1125,7 @@ mod tests {
             poll_fn(|cx| server.poll_check_alive(cx)).await,
             HeartbeatStatus::Alive
         );
-        assert!(matches!(server.read_state, ReadState::Reading(_)));
+        assert!(matches!(server.read_state, ReadState::Reading));
 
         // Peer half-closes its write direction while that future is in flight.
         client.shutdown().await.unwrap();
@@ -1244,7 +1160,7 @@ mod tests {
             poll_fn(|cx| server.poll_check_alive(cx)).await,
             HeartbeatStatus::Alive
         );
-        assert!(matches!(server.read_state, ReadState::Reading(_)));
+        assert!(matches!(server.read_state, ReadState::Reading));
 
         client.write_all(b"late payload").await.unwrap();
         client.flush().await.unwrap();

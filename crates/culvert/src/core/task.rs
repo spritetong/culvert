@@ -8,13 +8,15 @@
 
 use crate::consts::{POOL_HEARTBEAT_TICK_INTERVAL, POOL_HEARTBEAT_TIMEOUT, ReverseTiming};
 use crate::core::coordinator::Microtask;
-use crate::core::error::TaskError;
 use crate::core::stage::{ActiveStage, ClosingStage, ConnectingContext, TaskWorkflow};
 use crate::core::state::{
     CloseReason, ExternalState, IdleId, IdlePolicy, JobId, PooledTransport, TaskDirective, TaskId,
     TaskOutcome,
 };
 use crate::io::stream::{HeartbeatStatus, StreamActivity};
+use futures_util::FutureExt;
+use futures_util::future::Either;
+use reusable_future::ReusableFutureRef;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
@@ -193,30 +195,32 @@ impl<W: TaskWorkflow> IoTask<W> {
                     policy,
                     enqueued_at,
                 } => {
-                    enum IdleBreak<I> {
-                        KeepaliveExit(IdleExitReason),
-                        Directive(Option<TaskDirective<I>>),
-                    }
-
-                    let brk = tokio::select! {
-                        biased;
-                        dir = self.directive_rx.recv() => IdleBreak::Directive(dir),
-                        reason = Self::drive_idle_keepalive(&mut transport, enqueued_at, policy) => {
-                            IdleBreak::KeepaliveExit(reason)
-                        }
+                    let directive_rx = &mut self.directive_rx;
+                    let outcome = {
+                        let keepalive =
+                            Self::drive_idle_keepalive(&mut transport, enqueued_at, policy);
+                        tokio::pin!(keepalive);
+                        poll_fn(|cx| {
+                            if let Poll::Ready(dir) = directive_rx.poll_recv(cx) {
+                                return Poll::Ready(Either::Left(dir));
+                            }
+                            if let Poll::Ready(reason) = keepalive.as_mut().poll(cx) {
+                                return Poll::Ready(Either::Right(reason));
+                            }
+                            Poll::Pending
+                        })
+                        .await
                     };
 
-                    match brk {
-                        IdleBreak::Directive(Some(TaskDirective::Assign { job_id, input })) => {
+                    match outcome {
+                        Either::Left(Some(TaskDirective::Assign { job_id, input })) => {
                             TaskPhase::Connecting {
                                 job_id,
                                 input,
                                 transport: Some(transport),
                             }
                         }
-                        IdleBreak::Directive(Some(TaskDirective::CloseTransport {
-                            expected_idle_id,
-                        })) => {
+                        Either::Left(Some(TaskDirective::CloseTransport { expected_idle_id })) => {
                             if expected_idle_id.is_none_or(|exp| exp == idle_id) {
                                 drop(transport);
                                 self.clear_idle_or_exit(idle_id, None)
@@ -229,7 +233,7 @@ impl<W: TaskWorkflow> IoTask<W> {
                                 }
                             }
                         }
-                        IdleBreak::Directive(Some(TaskDirective::ExtractTransport {
+                        Either::Left(Some(TaskDirective::ExtractTransport {
                             expected_idle_id,
                             reply,
                         })) => {
@@ -254,19 +258,18 @@ impl<W: TaskWorkflow> IoTask<W> {
                                 }
                             }
                         }
-                        IdleBreak::Directive(Some(TaskDirective::Drain)) => {
+                        Either::Left(Some(TaskDirective::Drain)) => {
                             drop(transport);
                             self.clear_idle_or_exit(idle_id, None)
                         }
-                        IdleBreak::Directive(Some(TaskDirective::Shutdown) | None) => {
+                        Either::Left(Some(TaskDirective::Shutdown) | None) => {
                             drop(transport);
                             TaskPhase::Closed {
                                 outcome: TaskOutcome::Shutdown,
                             }
                         }
-                        IdleBreak::Directive(Some(TaskDirective::SupplyIdle {
-                            transport: extra,
-                            ..
+                        Either::Left(Some(TaskDirective::SupplyIdle {
+                            transport: extra, ..
                         })) => {
                             // Unexpected SupplyIdle while already Idle: return synchronously to Coordinator.
                             self.return_transport(extra);
@@ -277,7 +280,7 @@ impl<W: TaskWorkflow> IoTask<W> {
                                 enqueued_at,
                             }
                         }
-                        IdleBreak::KeepaliveExit(reason) => {
+                        Either::Right(reason) => {
                             let dead_session = match reason {
                                 IdleExitReason::Dead(sid) => sid,
                                 IdleExitReason::Expired => None,
@@ -294,25 +297,31 @@ impl<W: TaskWorkflow> IoTask<W> {
                 } => {
                     let mut ctx =
                         ConnectingContext::new(self.id, job_id, transport, &self.micro_tx);
-                    enum ConnectBreak<A, I> {
-                        Done(Result<A, TaskError>),
-                        Directive(Option<TaskDirective<I>>),
-                    }
-
-                    let res = tokio::select! {
-                        biased;
-                        dir = self.directive_rx.recv() => ConnectBreak::Directive(dir),
-                        res = self.workflow.connect(&mut ctx, input) => ConnectBreak::Done(res),
+                    let workflow = &self.workflow;
+                    let directive_rx = &mut self.directive_rx;
+                    let res = {
+                        let connect_fut = workflow.connect(&mut ctx, input);
+                        tokio::pin!(connect_fut);
+                        poll_fn(|cx| {
+                            if let Poll::Ready(dir) = directive_rx.poll_recv(cx) {
+                                return Poll::Ready(Either::Left(dir));
+                            }
+                            if let Poll::Ready(stage_res) = connect_fut.as_mut().poll(cx) {
+                                return Poll::Ready(Either::Right(stage_res));
+                            }
+                            Poll::Pending
+                        })
+                        .await
                     };
 
                     match res {
-                        ConnectBreak::Directive(Some(TaskDirective::Shutdown) | None) => {
+                        Either::Left(Some(TaskDirective::Shutdown) | None) => {
                             self.recycle_or_exit(job_id, TaskOutcome::Shutdown, true)
                         }
-                        ConnectBreak::Directive(Some(TaskDirective::Drain)) => {
+                        Either::Left(Some(TaskDirective::Drain)) => {
                             self.recycle_or_exit(job_id, TaskOutcome::GracefullyDrained, false)
                         }
-                        ConnectBreak::Directive(Some(TaskDirective::SupplyIdle {
+                        Either::Left(Some(TaskDirective::SupplyIdle {
                             transport: unwanted,
                             ..
                         })) => {
@@ -320,17 +329,14 @@ impl<W: TaskWorkflow> IoTask<W> {
                             self.return_transport(unwanted);
                             self.recycle_or_exit(job_id, TaskOutcome::GracefullyDrained, false)
                         }
-                        ConnectBreak::Directive(Some(TaskDirective::ExtractTransport {
-                            reply,
-                            ..
-                        })) => {
+                        Either::Left(Some(TaskDirective::ExtractTransport { reply, .. })) => {
                             let _ = reply.send(None);
                             self.recycle_or_exit(job_id, TaskOutcome::GracefullyDrained, false)
                         }
-                        ConnectBreak::Directive(Some(TaskDirective::CloseTransport { .. })) => {
+                        Either::Left(Some(TaskDirective::CloseTransport { .. })) => {
                             self.recycle_or_exit(job_id, TaskOutcome::GracefullyDrained, false)
                         }
-                        ConnectBreak::Directive(Some(TaskDirective::Assign {
+                        Either::Left(Some(TaskDirective::Assign {
                             job_id: next_job,
                             input: next_input,
                         })) => {
@@ -342,68 +348,66 @@ impl<W: TaskWorkflow> IoTask<W> {
                                 transport: None,
                             }
                         }
-                        ConnectBreak::Done(Ok(stage)) => {
+                        Either::Right(Ok(stage)) => {
                             let next = TaskPhase::Active { job_id, stage };
                             self.report_state(job_id, next.external_state());
                             next
                         }
-                        ConnectBreak::Done(Err(err)) => {
+                        Either::Right(Err(err)) => {
                             self.recycle_or_exit(job_id, TaskOutcome::Failed(err), false)
                         }
                     }
                 }
                 TaskPhase::Active { job_id, mut stage } => {
-                    enum ActiveBreak<I> {
-                        Finished(Result<(), TaskError>),
-                        Directive(Option<TaskDirective<I>>),
-                    }
-
-                    let brk = tokio::select! {
-                        biased;
-                        dir = self.directive_rx.recv() => ActiveBreak::Directive(dir),
-                        res = poll_fn(|cx| stage.poll_drive(cx)) => ActiveBreak::Finished(res),
-                    };
-
-                    let (reason, outcome, shutdown_after_close) = match brk {
-                        ActiveBreak::Directive(Some(TaskDirective::Shutdown) | None) => (
-                            CloseReason::GracefulDrain,
-                            TaskOutcome::GracefullyDrained,
-                            true,
-                        ),
-                        ActiveBreak::Directive(Some(TaskDirective::Drain)) => (
-                            CloseReason::GracefulDrain,
-                            TaskOutcome::GracefullyDrained,
-                            false,
-                        ),
-                        ActiveBreak::Directive(Some(TaskDirective::SupplyIdle {
-                            transport,
-                            ..
-                        })) => {
-                            self.return_transport(transport);
-                            phase = TaskPhase::Active { job_id, stage };
-                            continue;
+                    let id = self.id;
+                    let directive_rx = &mut self.directive_rx;
+                    let micro_tx = &self.micro_tx;
+                    let (reason, outcome, shutdown_after_close) = poll_fn(|cx| {
+                        loop {
+                            if let Poll::Ready(dir) = directive_rx.poll_recv(cx) {
+                                match dir {
+                                    Some(TaskDirective::Shutdown) | None => {
+                                        return Poll::Ready((
+                                            CloseReason::GracefulDrain,
+                                            TaskOutcome::GracefullyDrained,
+                                            true,
+                                        ));
+                                    }
+                                    Some(TaskDirective::Drain) => {
+                                        return Poll::Ready((
+                                            CloseReason::GracefulDrain,
+                                            TaskOutcome::GracefullyDrained,
+                                            false,
+                                        ));
+                                    }
+                                    Some(TaskDirective::SupplyIdle { transport, .. }) => {
+                                        Self::send_return_transport(micro_tx, id, transport);
+                                        continue;
+                                    }
+                                    Some(TaskDirective::ExtractTransport { reply, .. }) => {
+                                        let _ = reply.send(None);
+                                        continue;
+                                    }
+                                    Some(
+                                        TaskDirective::Assign { .. }
+                                        | TaskDirective::CloseTransport { .. },
+                                    ) => continue,
+                                }
+                            }
+                            if let Poll::Ready(res) = stage.poll_drive(cx) {
+                                return Poll::Ready(match res {
+                                    Ok(()) => {
+                                        (CloseReason::NormalEnd, TaskOutcome::Completed, false)
+                                    }
+                                    Err(err) => {
+                                        (CloseReason::StageError, TaskOutcome::Failed(err), false)
+                                    }
+                                });
+                            }
+                            return Poll::Pending;
                         }
-                        ActiveBreak::Directive(Some(TaskDirective::ExtractTransport {
-                            reply,
-                            ..
-                        })) => {
-                            let _ = reply.send(None);
-                            phase = TaskPhase::Active { job_id, stage };
-                            continue;
-                        }
-                        ActiveBreak::Directive(Some(
-                            TaskDirective::Assign { .. } | TaskDirective::CloseTransport { .. },
-                        )) => {
-                            phase = TaskPhase::Active { job_id, stage };
-                            continue;
-                        }
-                        ActiveBreak::Finished(Ok(())) => {
-                            (CloseReason::NormalEnd, TaskOutcome::Completed, false)
-                        }
-                        ActiveBreak::Finished(Err(err)) => {
-                            (CloseReason::StageError, TaskOutcome::Failed(err), false)
-                        }
-                    };
+                    })
+                    .await;
 
                     let next = TaskPhase::Closing {
                         job_id,
@@ -459,53 +463,55 @@ impl<W: TaskWorkflow> IoTask<W> {
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let max_age_sleep = policy.max_idle_age.map(|max_age| {
+        let mut max_age_sleep: ReusableFutureRef<'static, ()> = ReusableFutureRef::default();
+        if let Some(max_age) = policy.max_idle_age {
             let margin = ReverseTiming::pool_expiration_margin(max_age);
             let effective = max_age.saturating_sub(margin);
-            Box::pin(tokio::time::sleep_until((enqueued_at + effective).into()))
-        });
-        tokio::pin!(max_age_sleep);
+            max_age_sleep.set(move || tokio::time::sleep_until((enqueued_at + effective).into()));
+        }
 
         loop {
-            tokio::select! {
-                biased;
-                _ = async {
-                    if let Some(s) = max_age_sleep.as_mut().as_pin_mut() {
-                        s.await;
-                    }
-                }, if max_age_sleep.is_some() => {
-                    return IdleExitReason::Expired;
+            let expired = poll_fn(|cx| {
+                if max_age_sleep.poll_unpin(cx).is_ready() {
+                    return Poll::Ready(true);
                 }
-                _ = interval.tick() => {
-                    let alive = poll_fn(|cx| match transport.stream.poll_check_alive(cx) {
-                        Poll::Ready(HeartbeatStatus::Dead) => Poll::Ready(false),
-                        _ => Poll::Ready(true),
-                    })
-                    .await;
-                    if !alive {
-                        return IdleExitReason::Dead(transport.session_id);
-                    }
+                if interval.poll_tick(cx).is_ready() {
+                    return Poll::Ready(false);
+                }
+                Poll::Pending
+            })
+            .await;
+            if expired {
+                return IdleExitReason::Expired;
+            }
 
-                    let (probe, expired) = StreamActivity::heartbeat_timing(
-                        transport.stream.last_activity_ms(),
-                        StreamActivity::now_ms(),
-                        policy.heartbeat_interval,
-                        policy.idle_timeout,
-                    );
-                    if expired {
-                        return IdleExitReason::Expired;
-                    }
+            let alive = poll_fn(|cx| match transport.stream.poll_check_alive(cx) {
+                Poll::Ready(HeartbeatStatus::Dead) => Poll::Ready(false),
+                _ => Poll::Ready(true),
+            })
+            .await;
+            if !alive {
+                return IdleExitReason::Dead(transport.session_id);
+            }
 
-                    if policy.probe_enabled && probe {
-                        let ping_res = tokio::time::timeout(
-                            POOL_HEARTBEAT_TIMEOUT,
-                            poll_fn(|cx| transport.stream.poll_send_ping(cx)),
-                        )
-                        .await;
-                        if !matches!(ping_res, Ok(Ok(()))) {
-                            return IdleExitReason::Dead(transport.session_id);
-                        }
-                    }
+            let (probe, expired) = StreamActivity::heartbeat_timing(
+                transport.stream.last_activity_ms(),
+                StreamActivity::now_ms(),
+                policy.heartbeat_interval,
+                policy.idle_timeout,
+            );
+            if expired {
+                return IdleExitReason::Expired;
+            }
+
+            if policy.probe_enabled && probe {
+                let ping_res = tokio::time::timeout(
+                    POOL_HEARTBEAT_TIMEOUT,
+                    poll_fn(|cx| transport.stream.poll_send_ping(cx)),
+                )
+                .await;
+                if !matches!(ping_res, Ok(Ok(()))) {
+                    return IdleExitReason::Dead(transport.session_id);
                 }
             }
         }
@@ -519,11 +525,16 @@ impl<W: TaskWorkflow> IoTask<W> {
         });
     }
 
+    fn send_return_transport(
+        micro_tx: &mpsc::UnboundedSender<Microtask>,
+        id: TaskId,
+        transport: PooledTransport,
+    ) {
+        let _ = micro_tx.send(Microtask::ReturnTransport { id, transport });
+    }
+
     fn return_transport(&self, transport: PooledTransport) {
-        let _ = self.micro_tx.send(Microtask::ReturnTransport {
-            id: self.id,
-            transport,
-        });
+        Self::send_return_transport(&self.micro_tx, self.id, transport);
     }
 
     fn clear_idle_or_exit(&self, idle_id: IdleId, dead_session: Option<u64>) -> TaskPhase<W> {

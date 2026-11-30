@@ -6,8 +6,9 @@
 //! dispatch, strict FIFO ordering, channel-instance failure isolation, and single failover.
 //! All comments and docstrings must be in English.
 
+use futures_util::FutureExt;
+use reusable_future::{Poll, ReusableFutureRef, poll_fn};
 use std::collections::VecDeque;
-use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -18,11 +19,6 @@ use tracing::warn;
 use crate::control::channel::{SendCommitGate, SignalingHandle};
 use crate::control::stream::ControlMessage;
 use crate::core::error::TunnelError;
-
-enum InFlightEvent {
-    CallerCancelled,
-    Finished(Result<Result<(), TunnelError>, tokio::task::JoinError>),
-}
 
 enum RouterCommand {
     Send {
@@ -164,6 +160,10 @@ struct SignalingRouterActor {
     cmd_rx: mpsc::UnboundedReceiver<RouterCommand>,
     pending_sends: VecDeque<PendingSend>,
     in_flight: Option<InFlightSend>,
+    primary_closed_id: u64,
+    primary_closed: ReusableFutureRef<'static, ()>,
+    standby_closed_id: u64,
+    standby_closed: ReusableFutureRef<'static, ()>,
     epoch_tx: watch::Sender<u64>,
     attach_notify: ArcNotify,
 }
@@ -182,25 +182,36 @@ impl SignalingRouterActor {
         });
     }
 
-    async fn poll_slot_closed(slot: &Option<ChannelSlot>) {
+    fn sync_slot_close_watch(
+        slot: &Option<ChannelSlot>,
+        watch_id: &mut u64,
+        watch: &mut ReusableFutureRef<'static, ()>,
+    ) {
         match slot {
-            Some(c) => c.handle.closed().await,
-            None => pending::<()>().await,
+            Some(c) if *watch_id == c.id && !watch.is_empty() => {}
+            Some(c) => {
+                *watch_id = c.id;
+                let handle = c.handle.clone();
+                watch.set(move || async move { handle.closed().await });
+            }
+            None => {
+                *watch_id = 0;
+                watch.reset();
+            }
         }
     }
 
-    async fn poll_in_flight_event(in_flight: &mut Option<InFlightSend>) -> InFlightEvent {
-        let Some(active) = in_flight.as_mut() else {
-            return pending().await;
-        };
-        let watch_cancel = !active.cancelled_by_caller;
-        let reply = &mut active.pending.reply;
-        let task = &mut active.task;
-        tokio::select! {
-            biased;
-            () = reply.closed(), if watch_cancel => InFlightEvent::CallerCancelled,
-            res = task => InFlightEvent::Finished(res),
-        }
+    fn sync_close_watches(&mut self) {
+        Self::sync_slot_close_watch(
+            &self.state.primary,
+            &mut self.primary_closed_id,
+            &mut self.primary_closed,
+        );
+        Self::sync_slot_close_watch(
+            &self.state.standby,
+            &mut self.standby_closed_id,
+            &mut self.standby_closed,
+        );
     }
 
     fn dispatch_next_if_idle(&mut self) {
@@ -297,72 +308,87 @@ impl SignalingRouterActor {
         self.dispatch_next_if_idle();
     }
 
+    fn handle_command(&mut self, cmd: RouterCommand) {
+        match cmd {
+            RouterCommand::Send {
+                message,
+                timeout,
+                gate,
+                reply,
+            } => {
+                if !reply.is_closed() && !gate.is_cancelled() {
+                    self.pending_sends.push_back(PendingSend {
+                        message,
+                        timeout,
+                        gate,
+                        reply,
+                        retried_on_failover: false,
+                    });
+                    self.dispatch_next_if_idle();
+                }
+            }
+            RouterCommand::Attach { handle } => {
+                self.state.attach(handle);
+                self.publish_epoch();
+                self.attach_notify.notify_waiters();
+                self.dispatch_next_if_idle();
+            }
+            RouterCommand::Detach => {
+                self.state.detach();
+            }
+            RouterCommand::HasActiveChannel { reply } => {
+                let active = self.state.has_active_channel();
+                let _ = reply.send(active);
+            }
+            RouterCommand::PromoteIfClosed { reply } => {
+                let promoted = self.state.promote_standby_if_closed();
+                self.publish_epoch();
+                let _ = reply.send(promoted);
+                self.dispatch_next_if_idle();
+            }
+        }
+    }
+
     async fn run(mut self) {
-        loop {
-            tokio::select! {
-                biased;
-                () = Self::poll_slot_closed(&self.state.primary), if self.state.primary.is_some() => {
+        poll_fn(|cx| {
+            loop {
+                self.sync_close_watches();
+
+                if self.state.primary.is_some() && self.primary_closed.poll_unpin(cx).is_ready() {
                     self.state.promote_standby_if_closed();
                     self.publish_epoch();
                     self.dispatch_next_if_idle();
+                    continue;
                 }
-                () = Self::poll_slot_closed(&self.state.standby), if self.state.standby.is_some() => {
+                if self.state.standby.is_some() && self.standby_closed.poll_unpin(cx).is_ready() {
                     self.state.prune_closed_handles();
+                    continue;
                 }
-                evt = Self::poll_in_flight_event(&mut self.in_flight), if self.in_flight.is_some() => {
-                    match evt {
-                        InFlightEvent::CallerCancelled => {
-                            if let Some(ref mut active) = self.in_flight {
-                                active.cancelled_by_caller = true;
-                                let _ = active.pending.gate.try_cancel();
-                                active.wire_cancel.cancel();
-                            }
-                        }
-                        InFlightEvent::Finished(res) => {
-                            self.handle_in_flight_completion(res);
-                        }
+                if let Some(ref mut active) = self.in_flight {
+                    if !active.cancelled_by_caller
+                        && active.pending.reply.poll_closed(cx).is_ready()
+                    {
+                        active.cancelled_by_caller = true;
+                        let _ = active.pending.gate.try_cancel();
+                        active.wire_cancel.cancel();
+                        continue;
+                    }
+                    if let Poll::Ready(res) = active.task.poll_unpin(cx) {
+                        self.handle_in_flight_completion(res);
+                        continue;
                     }
                 }
-                cmd_opt = self.cmd_rx.recv() => {
+                if let Poll::Ready(cmd_opt) = self.cmd_rx.poll_recv(cx) {
                     let Some(cmd) = cmd_opt else {
-                        break;
+                        return Poll::Ready(());
                     };
-                    match cmd {
-                        RouterCommand::Send { message, timeout, gate, reply } => {
-                            if !reply.is_closed() && !gate.is_cancelled() {
-                                self.pending_sends.push_back(PendingSend {
-                                    message,
-                                    timeout,
-                                    gate,
-                                    reply,
-                                    retried_on_failover: false,
-                                });
-                                self.dispatch_next_if_idle();
-                            }
-                        }
-                        RouterCommand::Attach { handle } => {
-                            self.state.attach(handle);
-                            self.publish_epoch();
-                            self.attach_notify.notify_waiters();
-                            self.dispatch_next_if_idle();
-                        }
-                        RouterCommand::Detach => {
-                            self.state.detach();
-                        }
-                        RouterCommand::HasActiveChannel { reply } => {
-                            let active = self.state.has_active_channel();
-                            let _ = reply.send(active);
-                        }
-                        RouterCommand::PromoteIfClosed { reply } => {
-                            let promoted = self.state.promote_standby_if_closed();
-                            self.publish_epoch();
-                            let _ = reply.send(promoted);
-                            self.dispatch_next_if_idle();
-                        }
-                    }
+                    self.handle_command(cmd);
+                    continue;
                 }
+                return Poll::Pending;
             }
-        }
+        })
+        .await;
 
         if let Some(in_flight) = self.in_flight.take() {
             in_flight.task.abort();
@@ -397,6 +423,10 @@ impl SignalingRouter {
             cmd_rx,
             pending_sends: VecDeque::new(),
             in_flight: None,
+            primary_closed_id: 0,
+            primary_closed: ReusableFutureRef::default(),
+            standby_closed_id: 0,
+            standby_closed: ReusableFutureRef::default(),
             epoch_tx,
             attach_notify: std::sync::Arc::clone(&attach_notify),
         };

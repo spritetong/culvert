@@ -11,13 +11,13 @@ use crate::core::stage::{ActiveStage, ClosingStage};
 use crate::core::state::CloseReason;
 use crate::io::stream::{HeartbeatStatus, StreamActivity, StreamCaps, TunnelStream};
 use crate::relay::direction::TransferDirection;
+use futures_util::FutureExt;
+use reusable_future::ReusableFutureRef;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::time::Sleep;
 
 /// Optional atomic counters for observing transferred byte totals across stages.
 #[derive(Debug, Default)]
@@ -61,7 +61,7 @@ pub struct DuplexRelay {
     heartbeat_interval: Duration,
     idle_timeout: Duration,
     tick_interval: Duration,
-    heartbeat_timer: Pin<Box<Sleep>>,
+    heartbeat_timer: ReusableFutureRef<'static, ()>,
     counters: Option<Arc<RelayCounters>>,
 }
 
@@ -89,7 +89,7 @@ impl DuplexRelay {
             heartbeat_interval,
             idle_timeout,
             tick_interval,
-            heartbeat_timer: Box::pin(tokio::time::sleep(tick_interval)),
+            heartbeat_timer: ReusableFutureRef::default(),
             counters: None,
         }
     }
@@ -259,11 +259,14 @@ impl ActiveStage for DuplexRelay {
             return Poll::Ready(Ok(()));
         }
 
-        if self.heartbeat_timer.as_mut().poll(cx).is_ready() {
+        if self.heartbeat_timer.is_empty() {
             self.heartbeat_timer
-                .as_mut()
-                .reset(tokio::time::Instant::now() + self.tick_interval);
-            let _ = self.heartbeat_timer.as_mut().poll(cx);
+                .set(|| tokio::time::sleep(self.tick_interval));
+        }
+        if self.heartbeat_timer.poll_unpin(cx).is_ready() {
+            self.heartbeat_timer
+                .set(|| tokio::time::sleep(self.tick_interval));
+            let _ = self.heartbeat_timer.poll_unpin(cx);
             if let Err(err) = self.check_heartbeats(cx) {
                 self.sync_counters();
                 return Poll::Ready(Err(err));

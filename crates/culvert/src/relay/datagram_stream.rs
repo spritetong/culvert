@@ -14,12 +14,13 @@ use crate::io::stream::{HeartbeatStatus, StreamActivity, StreamCaps, TunnelStrea
 use crate::relay::datagram_queue::{DATAGRAM_BATCH_SIZE, DatagramQueue};
 use crate::relay::duplex::RelayCounters;
 use bytes::{Bytes, BytesMut};
+use futures_util::FutureExt;
+use reusable_future::ReusableFutureRef;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::time::Sleep;
 use tokio_util::io::poll_read_buf;
 
 /// Length-prefixed datagram <-> byte-stream relay implementing `ActiveStage`.
@@ -44,7 +45,7 @@ pub struct DatagramStreamRelay {
     tick_interval: Duration,
     pump_start_ms: u64,
     last_dgram_activity: Instant,
-    heartbeat_timer: Pin<Box<Sleep>>,
+    heartbeat_timer: ReusableFutureRef<'static, ()>,
     stream_is_first: bool,
     counters: Option<Arc<RelayCounters>>,
 }
@@ -85,7 +86,7 @@ impl DatagramStreamRelay {
             tick_interval,
             pump_start_ms: StreamActivity::now_ms(),
             last_dgram_activity: Instant::now(),
-            heartbeat_timer: Box::pin(tokio::time::sleep(tick_interval)),
+            heartbeat_timer: ReusableFutureRef::default(),
             stream_is_first,
             counters: None,
         }
@@ -351,11 +352,14 @@ impl ActiveStage for DatagramStreamRelay {
             return res;
         }
 
-        if self.heartbeat_timer.as_mut().poll(cx).is_ready() {
+        if self.heartbeat_timer.is_empty() {
             self.heartbeat_timer
-                .as_mut()
-                .reset(tokio::time::Instant::now() + self.tick_interval);
-            let _ = self.heartbeat_timer.as_mut().poll(cx);
+                .set(|| tokio::time::sleep(self.tick_interval));
+        }
+        if self.heartbeat_timer.poll_unpin(cx).is_ready() {
+            self.heartbeat_timer
+                .set(|| tokio::time::sleep(self.tick_interval));
+            let _ = self.heartbeat_timer.poll_unpin(cx);
             if let Poll::Ready(hb_res) = self.check_heartbeats(cx) {
                 self.sync_counters();
                 return Poll::Ready(hb_res);
