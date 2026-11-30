@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
-use culvert::backend::accept_one;
+use culvert::backend::TransportListener;
 use culvert::config::model::{AppConfig, EndpointConfig, TlsConfig, TunnelMode};
 use culvert::dialer::endpoint::EndpointContext;
 use culvert::transport::h3::H3Connector;
@@ -80,7 +80,7 @@ async fn test_quic_flow_control_hol_blocking_prevention() {
         let mut probe_tx_opt = Some(probe_tx);
 
         for stream_idx in 0..3 {
-            let (mut stream, _meta) = match accept_one(&mut listener).await {
+            let (mut stream, _meta) = match listener.accept_one().await {
                 Ok(pair) => pair,
                 Err(e) => {
                     panic!("Server accept error at stream {}: {:?}", stream_idx, e);

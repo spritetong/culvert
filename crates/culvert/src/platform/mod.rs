@@ -15,7 +15,7 @@ mod unix;
 #[cfg(not(windows))]
 pub use unix::*;
 
-use bytes::Bytes;
+use bytes::BytesMut;
 use reusable_future::ReusableFutureRef;
 use std::io;
 use std::net::SocketAddr;
@@ -29,9 +29,7 @@ use crate::core::stream::TunnelStream;
 use crate::io::addr::{L4Protocol, TargetAddr};
 use crate::io::channel::{Datagram, DatagramIo, FlowKey, IoChannel};
 
-pub use crate::io::addr::{
-    ListenAddr, PeerAddr, is_uds_path, normalize_uds_path, parse_listen_addr, parse_target_addr,
-};
+pub use crate::io::addr::{ListenAddr, PeerAddr};
 
 /// Result type produced when accepting a stream from a `GenericListener`.
 pub type GenericAcceptOutput = Result<(Box<dyn TunnelStream>, PeerAddr), TunnelError>;
@@ -46,10 +44,11 @@ pub enum GenericListener {
 impl GenericListener {
     /// Binds to a dual-stack TCP port (:port), standard TCP address (addr:port), or Unix Domain Socket path.
     pub async fn bind(addr: &str) -> Result<Self, TunnelError> {
-        let listen_addr = parse_listen_addr(addr)?;
+        let listen_addr = ListenAddr::parse(addr)?;
         match listen_addr {
             ListenAddr::DualStack(port) => {
-                let std_listener = create_dual_stack_tcp_listener(port).map_err(TunnelError::Io)?;
+                let std_listener =
+                    PlatformNet::create_dual_stack_tcp_listener(port).map_err(TunnelError::Io)?;
                 std_listener
                     .set_nonblocking(true)
                     .map_err(TunnelError::Io)?;
@@ -126,39 +125,50 @@ impl GenericListener {
     }
 }
 
-/// Connects to a destination TargetAddr (IP, Domain, or UDS Path) using TCP/UDS stream.
-pub async fn connect_target(target: &TargetAddr) -> Result<Box<dyn TunnelStream>, TunnelError> {
-    match target {
-        TargetAddr::Ip(sa) => {
-            let stream = TcpStream::connect(*sa).await.map_err(TunnelError::Io)?;
-            let _ = SocketTuner::tune_tcp_stream(&stream, true);
-            Ok(Box::new(stream))
-        }
-        TargetAddr::Domain(host, port) => {
-            let stream = TcpStream::connect((host.as_str(), *port))
-                .await
-                .map_err(TunnelError::Io)?;
-            let _ = SocketTuner::tune_tcp_stream(&stream, true);
-            Ok(Box::new(stream))
-        }
-        TargetAddr::Path(path) => {
-            let stream = connect_uds(path).await.map_err(TunnelError::Io)?;
-            Ok(stream)
+pub struct PlatformSignal;
+
+/// Platform-level socket, dual-stack listener, and target connection helpers.
+pub struct PlatformNet;
+
+impl PlatformNet {
+    /// Connects to a destination `TargetAddr` (IP, Domain, or UDS Path) using TCP/UDS stream.
+    pub async fn connect_target(target: &TargetAddr) -> Result<Box<dyn TunnelStream>, TunnelError> {
+        match target {
+            TargetAddr::Ip(sa) => {
+                let stream = TcpStream::connect(*sa).await.map_err(TunnelError::Io)?;
+                let _ = SocketTuner::tune_tcp_stream(&stream, true);
+                Ok(Box::new(stream))
+            }
+            TargetAddr::Domain(host, port) => {
+                let stream = TcpStream::connect((host.as_str(), *port))
+                    .await
+                    .map_err(TunnelError::Io)?;
+                let _ = SocketTuner::tune_tcp_stream(&stream, true);
+                Ok(Box::new(stream))
+            }
+            TargetAddr::Path(path) => {
+                let stream = PlatformUdsListener::connect(path)
+                    .await
+                    .map_err(TunnelError::Io)?;
+                Ok(stream)
+            }
         }
     }
-}
 
-/// Connects to a target address or UDS path specified as a string.
-pub async fn connect_target_str(target_str: &str) -> Result<Box<dyn TunnelStream>, TunnelError> {
-    let target = parse_target_addr(target_str)?;
-    connect_target(&target).await
+    /// Connects to a target address or UDS path specified as a string.
+    pub async fn connect_target_str(
+        target_str: &str,
+    ) -> Result<Box<dyn TunnelStream>, TunnelError> {
+        let target = TargetAddr::parse(target_str)?;
+        Self::connect_target(&target).await
+    }
 }
 
 /// Connected outbound UDP socket implementing `DatagramIo` for relaying to a specific backend target.
 pub struct ConnectedUdpSocket {
     socket: UdpSocket,
     peer_addr: SocketAddr,
-    recv_buf: Vec<u8>,
+    recv_buf: BytesMut,
 }
 
 impl ConnectedUdpSocket {
@@ -199,7 +209,7 @@ impl ConnectedUdpSocket {
         Ok(Self {
             socket,
             peer_addr,
-            recv_buf: vec![0u8; 65536],
+            recv_buf: BytesMut::with_capacity(65536),
         })
     }
 }
@@ -214,42 +224,43 @@ impl DatagramIo for ConnectedUdpSocket {
             return Poll::Ready(Ok(0));
         }
 
-        let mut buf = tokio::io::ReadBuf::new(&mut self.recv_buf);
-        match self.socket.poll_recv(cx, &mut buf) {
-            Poll::Ready(Ok(())) => {
-                let n = buf.filled().len();
-                batch[0] = Datagram {
-                    flow: FlowKey {
-                        peer: PeerAddr::Socket(self.peer_addr),
-                        target: None,
-                        protocol: L4Protocol::Udp,
-                    },
-                    payload: Bytes::copy_from_slice(&self.recv_buf[..n]),
-                };
-
-                let mut count = 1;
-                while count < batch.len() {
-                    match self.socket.try_recv(&mut self.recv_buf) {
-                        Ok(extra_n) => {
-                            batch[count] = Datagram {
-                                flow: FlowKey {
-                                    peer: PeerAddr::Socket(self.peer_addr),
-                                    target: None,
-                                    protocol: L4Protocol::Udp,
-                                },
-                                payload: Bytes::copy_from_slice(&self.recv_buf[..extra_n]),
-                            };
-                            count += 1;
-                        }
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => break,
+        let mut count = 0;
+        while count < batch.len() {
+            self.recv_buf.clear();
+            if self.recv_buf.capacity() < 65536 {
+                self.recv_buf.reserve(65536);
+            }
+            match self.socket.try_recv_buf(&mut self.recv_buf) {
+                Ok(_) => {
+                    batch[count] = Datagram {
+                        flow: FlowKey {
+                            peer: PeerAddr::Socket(self.peer_addr),
+                            target: None,
+                            protocol: L4Protocol::Udp,
+                        },
+                        payload: self.recv_buf.split().freeze(),
+                    };
+                    count += 1;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if count > 0 {
+                        return Poll::Ready(Ok(count));
+                    }
+                    match self.socket.poll_recv_ready(cx) {
+                        Poll::Ready(Ok(())) => continue,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
                     }
                 }
-                Poll::Ready(Ok(count))
+                Err(e) => {
+                    if count > 0 {
+                        return Poll::Ready(Ok(count));
+                    }
+                    return Poll::Ready(Err(e));
+                }
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
         }
+        Poll::Ready(Ok(count))
     }
 
     fn poll_send(&mut self, cx: &mut Context<'_>, batch: &[Datagram]) -> Poll<io::Result<usize>> {
@@ -289,207 +300,211 @@ impl DatagramIo for ConnectedUdpSocket {
 /// instead, which blocks co-resident binders while still permitting rebind
 /// during `TIME_WAIT`. This keeps the dual-stack listener's security posture
 /// identical across Windows and Unix for both TCP and UDP.
-#[cfg(windows)]
-fn configure_reuse(socket: &socket2::Socket) -> io::Result<()> {
-    // On Windows, `SO_REUSEADDR` carries BSD `SO_REUSEPORT` semantics: a second
-    // process that also sets `SO_REUSEADDR` can bind the same `addr:port` and
-    // will *also* receive (thus duplicate / intercept) UDP datagrams. We use
-    // `SO_EXCLUSIVEADDRUSE` instead, which blocks any co-resident bind while
-    // still allowing rebind during `TIME_WAIT`. This keeps the listener's
-    // security posture identical to Unix for both TCP and UDP.
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{
-        SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt,
-    };
-    let s: SOCKET = socket.as_raw_socket() as SOCKET;
-    let on: i32 = 1;
-    // SAFETY: `on` outlives the call; optval/optlen describe a single i32.
-    let ret = unsafe {
-        setsockopt(
-            s,
-            SOL_SOCKET,
-            SO_EXCLUSIVEADDRUSE,
-            (&on as *const i32).cast::<u8>(),
-            std::mem::size_of::<i32>() as i32,
-        )
-    };
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-#[cfg(not(windows))]
-fn configure_reuse(socket: &socket2::Socket) -> io::Result<()> {
-    socket.set_reuse_address(true)
-}
-
-/// Creates an IPv6/IPv4 dual-stack TCP listener using `socket2` with `set_only_v6(false)`.
-/// Binds to `[::]:port`. Supported on Windows, Linux, and macOS.
-/// If IPv6 is not supported or disabled by the OS, gracefully falls back to IPv4 `0.0.0.0:port`.
-pub fn create_dual_stack_tcp_listener(port: u16) -> io::Result<std::net::TcpListener> {
-    match create_ipv6_dual_stack_tcp(port) {
-        Ok(l) => Ok(l),
-        Err(e) if is_ipv6_unsupported(&e) => {
-            tracing::warn!(
-                port,
-                error = %e,
-                "IPv6 is unsupported or disabled by OS, falling back :{} to 0.0.0.0:{}",
-                port, port
-            );
-            create_ipv4_tcp_listener(port)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-fn create_ipv6_dual_stack_tcp(port: u16) -> io::Result<std::net::TcpListener> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    socket.set_only_v6(false)?;
-    configure_reuse(&socket)?;
-    let bind_addr = std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, port, 0, 0);
-    socket.bind(&socket2::SockAddr::from(bind_addr))?;
-    socket.listen(1024)?;
-    Ok(socket.into())
-}
-
-fn create_ipv4_tcp_listener(port: u16) -> io::Result<std::net::TcpListener> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    configure_reuse(&socket)?;
-    let bind_addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port);
-    socket.bind(&socket2::SockAddr::from(bind_addr))?;
-    socket.listen(1024)?;
-    Ok(socket.into())
-}
-
-/// Creates an IPv6/IPv4 dual-stack UDP socket using `socket2` with `set_only_v6(false)`.
-/// Binds to `[::]:port`. Supported on Windows, Linux, and macOS.
-/// If IPv6 is not supported or disabled by the OS, gracefully falls back to IPv4 `0.0.0.0:port`.
-pub fn create_dual_stack_udp_socket(port: u16) -> io::Result<std::net::UdpSocket> {
-    match create_ipv6_dual_stack_udp(port) {
-        Ok(s) => Ok(s),
-        Err(e) if is_ipv6_unsupported(&e) => {
-            tracing::warn!(
-                port,
-                error = %e,
-                "IPv6 is unsupported or disabled by OS, falling back :{} to 0.0.0.0:{}",
-                port, port
-            );
-            create_ipv4_udp_socket(port)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-fn create_ipv6_dual_stack_udp(port: u16) -> io::Result<std::net::UdpSocket> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )?;
-    socket.set_only_v6(false)?;
-    configure_reuse(&socket)?;
-    let bind_addr = std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, port, 0, 0);
-    socket.bind(&socket2::SockAddr::from(bind_addr))?;
-    Ok(socket.into())
-}
-
-fn create_ipv4_udp_socket(port: u16) -> io::Result<std::net::UdpSocket> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )?;
-    configure_reuse(&socket)?;
-    let bind_addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port);
-    socket.bind(&socket2::SockAddr::from(bind_addr))?;
-    Ok(socket.into())
-}
-
-fn is_ipv6_unsupported(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::Unsupported
-        || err.kind() == io::ErrorKind::AddrNotAvailable
-        || err.raw_os_error() == Some(97) // Linux EAFNOSUPPORT
-        || err.raw_os_error() == Some(99) // Linux EADDRNOTAVAIL (e.g. net.ipv6.conf.all.disable_ipv6=1)
-        || err.raw_os_error() == Some(10047) // Windows WSAEAFNOSUPPORT
-        || err.raw_os_error() == Some(10049) // Windows WSAEADDRNOTAVAIL
-        || err.raw_os_error() == Some(47) // macOS/BSD EAFNOSUPPORT
-        || err.raw_os_error() == Some(49) // macOS/BSD EADDRNOTAVAIL
-}
-
-/// Connects to a destination `TargetAddr` returning either a stream or datagram `IoChannel`
-/// based on the specified L4 protocol.
-pub async fn connect_target_channel(
-    target: &TargetAddr,
-    protocol: L4Protocol,
-) -> Result<IoChannel, TunnelError> {
-    match protocol {
-        L4Protocol::Tcp => connect_target(target)
-            .await
-            .map(IoChannel::from_boxed_stream),
-        L4Protocol::Udp => {
-            let sock = ConnectedUdpSocket::connect(target).await?;
-            Ok(IoChannel::from_datagram(sock))
+impl PlatformNet {
+    #[cfg(windows)]
+    fn configure_reuse(socket: &socket2::Socket) -> io::Result<()> {
+        // On Windows, `SO_REUSEADDR` carries BSD `SO_REUSEPORT` semantics: a second
+        // process that also sets `SO_REUSEADDR` can bind the same `addr:port` and
+        // will *also* receive (thus duplicate / intercept) UDP datagrams. We use
+        // `SO_EXCLUSIVEADDRUSE` instead, which blocks any co-resident bind while
+        // still allowing rebind during `TIME_WAIT`. This keeps the listener's
+        // security posture identical to Unix for both TCP and UDP.
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt,
+        };
+        let s: SOCKET = socket.as_raw_socket() as SOCKET;
+        let on: i32 = 1;
+        // SAFETY: `on` outlives the call; optval/optlen describe a single i32.
+        let ret = unsafe {
+            setsockopt(
+                s,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&on as *const i32).cast::<u8>(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
-}
 
-/// Connects to a target address string returning an `IoChannel` matching `protocol`.
-pub async fn connect_target_channel_str(
-    target_str: &str,
-    protocol: L4Protocol,
-) -> Result<IoChannel, TunnelError> {
-    let target = parse_target_addr(target_str)?;
-    connect_target_channel(&target, protocol).await
+    #[cfg(not(windows))]
+    fn configure_reuse(socket: &socket2::Socket) -> io::Result<()> {
+        socket.set_reuse_address(true)
+    }
+
+    /// Creates an IPv6/IPv4 dual-stack TCP listener using `socket2` with `set_only_v6(false)`.
+    /// Binds to `[::]:port`. Supported on Windows, Linux, and macOS.
+    /// If IPv6 is not supported or disabled by the OS, gracefully falls back to IPv4 `0.0.0.0:port`.
+    pub fn create_dual_stack_tcp_listener(port: u16) -> io::Result<std::net::TcpListener> {
+        match Self::create_ipv6_dual_stack_tcp(port) {
+            Ok(l) => Ok(l),
+            Err(e) if Self::is_ipv6_unsupported(&e) => {
+                tracing::warn!(
+                    port,
+                    error = %e,
+                    "IPv6 is unsupported or disabled by OS, falling back :{} to 0.0.0.0:{}",
+                    port, port
+                );
+                Self::create_ipv4_tcp_listener(port)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn create_ipv6_dual_stack_tcp(port: u16) -> io::Result<std::net::TcpListener> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_only_v6(false)?;
+        Self::configure_reuse(&socket)?;
+        let bind_addr = std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, port, 0, 0);
+        socket.bind(&socket2::SockAddr::from(bind_addr))?;
+        socket.listen(1024)?;
+        Ok(socket.into())
+    }
+
+    fn create_ipv4_tcp_listener(port: u16) -> io::Result<std::net::TcpListener> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        Self::configure_reuse(&socket)?;
+        let bind_addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port);
+        socket.bind(&socket2::SockAddr::from(bind_addr))?;
+        socket.listen(1024)?;
+        Ok(socket.into())
+    }
+
+    /// Creates an IPv6/IPv4 dual-stack UDP socket using `socket2` with `set_only_v6(false)`.
+    /// Binds to `[::]:port`. Supported on Windows, Linux, and macOS.
+    /// If IPv6 is not supported or disabled by the OS, gracefully falls back to IPv4 `0.0.0.0:port`.
+    pub fn create_dual_stack_udp_socket(port: u16) -> io::Result<std::net::UdpSocket> {
+        match Self::create_ipv6_dual_stack_udp(port) {
+            Ok(s) => Ok(s),
+            Err(e) if Self::is_ipv6_unsupported(&e) => {
+                tracing::warn!(
+                    port,
+                    error = %e,
+                    "IPv6 is unsupported or disabled by OS, falling back :{} to 0.0.0.0:{}",
+                    port, port
+                );
+                Self::create_ipv4_udp_socket(port)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn create_ipv6_dual_stack_udp(port: u16) -> io::Result<std::net::UdpSocket> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        socket.set_only_v6(false)?;
+        Self::configure_reuse(&socket)?;
+        let bind_addr = std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, port, 0, 0);
+        socket.bind(&socket2::SockAddr::from(bind_addr))?;
+        Ok(socket.into())
+    }
+
+    fn create_ipv4_udp_socket(port: u16) -> io::Result<std::net::UdpSocket> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        Self::configure_reuse(&socket)?;
+        let bind_addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port);
+        socket.bind(&socket2::SockAddr::from(bind_addr))?;
+        Ok(socket.into())
+    }
+
+    fn is_ipv6_unsupported(err: &io::Error) -> bool {
+        err.kind() == io::ErrorKind::Unsupported
+            || err.kind() == io::ErrorKind::AddrNotAvailable
+            || err.raw_os_error() == Some(97) // Linux EAFNOSUPPORT
+            || err.raw_os_error() == Some(99) // Linux EADDRNOTAVAIL (e.g. net.ipv6.conf.all.disable_ipv6=1)
+            || err.raw_os_error() == Some(10047) // Windows WSAEAFNOSUPPORT
+            || err.raw_os_error() == Some(10049) // Windows WSAEADDRNOTAVAIL
+            || err.raw_os_error() == Some(47) // macOS/BSD EAFNOSUPPORT
+            || err.raw_os_error() == Some(49) // macOS/BSD EADDRNOTAVAIL
+    }
+
+    /// Connects to a destination `TargetAddr` returning either a stream or datagram `IoChannel`
+    /// based on the specified L4 protocol.
+    pub async fn connect_target_channel(
+        target: &TargetAddr,
+        protocol: L4Protocol,
+    ) -> Result<IoChannel, TunnelError> {
+        match protocol {
+            L4Protocol::Tcp => Self::connect_target(target)
+                .await
+                .map(IoChannel::from_boxed_stream),
+            L4Protocol::Udp => {
+                let sock = ConnectedUdpSocket::connect(target).await?;
+                Ok(IoChannel::from_datagram(sock))
+            }
+        }
+    }
+
+    /// Connects to a target address string returning an `IoChannel` matching `protocol`.
+    pub async fn connect_target_channel_str(
+        target_str: &str,
+        protocol: L4Protocol,
+    ) -> Result<IoChannel, TunnelError> {
+        let target = TargetAddr::parse(target_str)?;
+        Self::connect_target_channel(&target, protocol).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use std::path::PathBuf;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn test_is_uds_path() {
-        assert!(is_uds_path("unix:///tmp/test.sock"));
-        assert!(is_uds_path("ws+unix:///tmp/test.sock"));
-        assert!(is_uds_path("wss+unix:///tmp/test.sock"));
-        assert!(is_uds_path("unix://C:/temp/my.sock"));
-        assert!(is_uds_path("unix://./relative.sock"));
+        assert!(TargetAddr::is_uds_path("unix:///tmp/test.sock"));
+        assert!(TargetAddr::is_uds_path("ws+unix:///tmp/test.sock"));
+        assert!(TargetAddr::is_uds_path("wss+unix:///tmp/test.sock"));
+        assert!(TargetAddr::is_uds_path("unix://C:/temp/my.sock"));
+        assert!(TargetAddr::is_uds_path("unix://./relative.sock"));
 
-        assert!(!is_uds_path("/var/run/my.sock"));
-        assert!(!is_uds_path("test.sock"));
-        assert!(!is_uds_path("./local.sock"));
-        assert!(!is_uds_path("127.0.0.1:8080"));
-        assert!(!is_uds_path("0.0.0.0:443"));
-        assert!(!is_uds_path("[::1]:8080"));
-        assert!(!is_uds_path("localhost:8080"));
-        assert!(!is_uds_path("example.com:443"));
+        assert!(!TargetAddr::is_uds_path("/var/run/my.sock"));
+        assert!(!TargetAddr::is_uds_path("test.sock"));
+        assert!(!TargetAddr::is_uds_path("./local.sock"));
+        assert!(!TargetAddr::is_uds_path("127.0.0.1:8080"));
+        assert!(!TargetAddr::is_uds_path("0.0.0.0:443"));
+        assert!(!TargetAddr::is_uds_path("[::1]:8080"));
+        assert!(!TargetAddr::is_uds_path("localhost:8080"));
+        assert!(!TargetAddr::is_uds_path("example.com:443"));
     }
 
     #[test]
     fn test_normalize_uds_path() {
-        let p1 = normalize_uds_path("unix:///tmp/test.sock");
+        let p1 = TargetAddr::normalize_uds_path("unix:///tmp/test.sock");
         assert_eq!(p1, PathBuf::from("/tmp/test.sock"));
 
-        let p2 = normalize_uds_path("ws+unix:///tmp/test.sock");
+        let p2 = TargetAddr::normalize_uds_path("ws+unix:///tmp/test.sock");
         assert_eq!(p2, PathBuf::from("/tmp/test.sock"));
 
-        let p3 = normalize_uds_path("wss+unix:///tmp/test.sock");
+        let p3 = TargetAddr::normalize_uds_path("wss+unix:///tmp/test.sock");
         assert_eq!(p3, PathBuf::from("/tmp/test.sock"));
 
-        let p4 = normalize_uds_path("unix://C:/temp/test.sock");
+        let p4 = TargetAddr::normalize_uds_path("unix://C:/temp/test.sock");
         assert_eq!(p4, PathBuf::from("C:/temp/test.sock"));
 
-        let p5 = normalize_uds_path("unix:///C:/temp/test.sock");
+        let p5 = TargetAddr::normalize_uds_path("unix:///C:/temp/test.sock");
         assert_eq!(p5, PathBuf::from("C:/temp/test.sock"));
     }
 
@@ -509,7 +524,7 @@ mod tests {
             server_stream.flush().await.unwrap();
         });
 
-        let mut client_stream = connect_uds(&sock_path).await.unwrap();
+        let mut client_stream = PlatformUdsListener::connect(&sock_path).await.unwrap();
         client_stream.write_all(b"ping!").await.unwrap();
         client_stream.flush().await.unwrap();
 
@@ -538,7 +553,9 @@ mod tests {
             stream.flush().await.unwrap();
         });
 
-        let mut client = connect_target_str(&sock_str_clone).await.unwrap();
+        let mut client = PlatformNet::connect_target_str(&sock_str_clone)
+            .await
+            .unwrap();
         client.write_all(b"echo").await.unwrap();
         client.flush().await.unwrap();
 
@@ -672,25 +689,41 @@ mod tests {
 
     #[test]
     fn test_is_ipv6_unsupported_error_codes() {
-        assert!(is_ipv6_unsupported(&io::Error::from(
+        assert!(PlatformNet::is_ipv6_unsupported(&io::Error::from(
             io::ErrorKind::Unsupported
         )));
-        assert!(is_ipv6_unsupported(&io::Error::from(
+        assert!(PlatformNet::is_ipv6_unsupported(&io::Error::from(
             io::ErrorKind::AddrNotAvailable
         )));
-        assert!(is_ipv6_unsupported(&io::Error::from_raw_os_error(97))); // Linux EAFNOSUPPORT
-        assert!(is_ipv6_unsupported(&io::Error::from_raw_os_error(99))); // Linux EADDRNOTAVAIL
-        assert!(is_ipv6_unsupported(&io::Error::from_raw_os_error(10047))); // Windows WSAEAFNOSUPPORT
-        assert!(is_ipv6_unsupported(&io::Error::from_raw_os_error(10049))); // Windows WSAEADDRNOTAVAIL
-        assert!(is_ipv6_unsupported(&io::Error::from_raw_os_error(47))); // macOS/BSD EAFNOSUPPORT
-        assert!(is_ipv6_unsupported(&io::Error::from_raw_os_error(49))); // macOS/BSD EADDRNOTAVAIL
+        assert!(PlatformNet::is_ipv6_unsupported(
+            &io::Error::from_raw_os_error(97)
+        )); // Linux EAFNOSUPPORT
+        assert!(PlatformNet::is_ipv6_unsupported(
+            &io::Error::from_raw_os_error(99)
+        )); // Linux EADDRNOTAVAIL
+        assert!(PlatformNet::is_ipv6_unsupported(
+            &io::Error::from_raw_os_error(10047)
+        )); // Windows WSAEAFNOSUPPORT
+        assert!(PlatformNet::is_ipv6_unsupported(
+            &io::Error::from_raw_os_error(10049)
+        )); // Windows WSAEADDRNOTAVAIL
+        assert!(PlatformNet::is_ipv6_unsupported(
+            &io::Error::from_raw_os_error(47)
+        )); // macOS/BSD EAFNOSUPPORT
+        assert!(PlatformNet::is_ipv6_unsupported(
+            &io::Error::from_raw_os_error(49)
+        )); // macOS/BSD EADDRNOTAVAIL
 
         // InUse must NOT be considered unsupported IPv6 (it should fail rather than silently bind wrong port)
-        assert!(!is_ipv6_unsupported(&io::Error::from(
+        assert!(!PlatformNet::is_ipv6_unsupported(&io::Error::from(
             io::ErrorKind::AddrInUse
         )));
-        assert!(!is_ipv6_unsupported(&io::Error::from_raw_os_error(98))); // Linux EADDRINUSE
-        assert!(!is_ipv6_unsupported(&io::Error::from_raw_os_error(10048))); // Windows WSAEADDRINUSE
+        assert!(!PlatformNet::is_ipv6_unsupported(
+            &io::Error::from_raw_os_error(98)
+        )); // Linux EADDRINUSE
+        assert!(!PlatformNet::is_ipv6_unsupported(
+            &io::Error::from_raw_os_error(10048)
+        )); // Windows WSAEADDRINUSE
     }
 
     #[test]
@@ -699,11 +732,11 @@ mod tests {
         let port = probe.local_addr().unwrap().port();
         drop(probe);
 
-        let tcp_l = create_ipv4_tcp_listener(port).unwrap();
+        let tcp_l = PlatformNet::create_ipv4_tcp_listener(port).unwrap();
         assert_eq!(tcp_l.local_addr().unwrap().port(), port);
         assert!(tcp_l.local_addr().unwrap().ip().is_unspecified());
 
-        let udp_s = create_ipv4_udp_socket(port).unwrap();
+        let udp_s = PlatformNet::create_ipv4_udp_socket(port).unwrap();
         assert_eq!(udp_s.local_addr().unwrap().port(), port);
         assert!(udp_s.local_addr().unwrap().ip().is_unspecified());
     }

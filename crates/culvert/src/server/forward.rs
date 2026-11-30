@@ -6,13 +6,13 @@
 //! activation, target dialing, and `ChannelRelay` data forwarding.
 //! All comments and docstrings must be in English.
 
-use crate::consts::{ACTIVATE_STREAM_ACK, POOL_DUMMY_HOST, reverse_ack_timeout};
+use crate::consts::{ACTIVATE_STREAM_ACK, POOL_DUMMY_HOST, ReverseTiming};
 use crate::core::error::TaskError;
 use crate::core::stage::{ConnectingContext, TaskWorkflow};
 use crate::core::stream::TunnelStream;
-use crate::io::addr::{L4Protocol, TargetAddr, parse_target_addr};
+use crate::io::addr::{L4Protocol, TargetAddr};
 use crate::io::channel::IoChannel;
-use crate::pool::activation::decode_activation_until_cancel;
+use crate::pool::activation::ActivationHeader;
 use crate::relay::ChannelRelay;
 use crate::transport::StreamMetadata;
 use std::time::Duration;
@@ -57,14 +57,14 @@ impl ServerForwardWorkflow {
         stream: &mut Box<dyn TunnelStream>,
     ) -> Result<(Option<TargetAddr>, L4Protocol), TaskError> {
         let no_local_cancel = CancellationToken::new();
-        let header = decode_activation_until_cancel(stream, &no_local_cancel)
+        let header = ActivationHeader::decode_until_cancel(stream, &no_local_cancel)
             .await
             .map_err(|err| TaskError::StageFailed(err.to_string()))?
             .ok_or_else(|| {
                 TaskError::StageFailed("pooled forward stream closed before activation".into())
             })?;
 
-        let ack_timeout = reverse_ack_timeout(self.idle_timeout);
+        let ack_timeout = ReverseTiming::ack_timeout(self.idle_timeout);
         tokio::time::timeout(ack_timeout, async {
             stream.write_all(&[ACTIVATE_STREAM_ACK]).await?;
             stream.flush().await
@@ -88,7 +88,7 @@ impl ServerForwardWorkflow {
         dynamic_target.or(valid_meta).or_else(|| {
             self.default_target
                 .as_deref()
-                .and_then(|s| parse_target_addr(s).ok())
+                .and_then(|s| TargetAddr::parse(s).ok())
         })
     }
 }
@@ -130,9 +130,10 @@ impl TaskWorkflow for ServerForwardWorkflow {
                 TaskError::StageFailed("forward stream arrived without target address".into())
             })?;
 
-        let target_channel = crate::platform::connect_target_channel(&target, effective_proto)
-            .await
-            .map_err(|err| TaskError::StageFailed(err.to_string()))?;
+        let target_channel =
+            crate::platform::PlatformNet::connect_target_channel(&target, effective_proto)
+                .await
+                .map_err(|err| TaskError::StageFailed(err.to_string()))?;
 
         Ok(ChannelRelay::from_channels(
             inbound_channel,

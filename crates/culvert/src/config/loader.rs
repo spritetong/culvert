@@ -123,7 +123,7 @@ impl ConfigLoader {
                 ));
             }
             if let Some(ref iface) = d.bind_interface {
-                crate::platform::validate_bind_interface(iface)?;
+                crate::platform::PlatformNet::validate_bind_interface(iface)?;
             }
             if let Some(ref proxy_url) = d.proxy {
                 crate::dialer::proxy::ProxyConfig::parse(proxy_url)?;
@@ -175,7 +175,7 @@ impl ConfigLoader {
                 ));
             }
             if let Some(ref dt) = server.default_target {
-                crate::io::addr::parse_target_addr(dt).map_err(|_| {
+                crate::io::addr::TargetAddr::parse(dt).map_err(|_| {
                     TunnelError::Config(format!(
                         "server.default_target '{}' is invalid. Expected 'host:port' or 'ip:port'",
                         dt
@@ -368,14 +368,14 @@ impl ConfigLoader {
             // Port mappings validation
             let canonical_mappings = tunnel.canonical_mappings()?;
             for mapping in &canonical_mappings {
-                let _ = crate::io::addr::parse_listen_addr(&mapping.listen).map_err(|_| {
+                let _ = crate::io::addr::ListenAddr::parse(&mapping.listen).map_err(|_| {
                     TunnelError::Config(format!(
                         "tunnel '{}': invalid listen address '{}' in mapping. Expected ':port', 'ip:port', 'hostname:port', or 'unix://path'",
                         tunnel.tag, mapping.listen
                     ))
                 })?;
 
-                let _ = crate::io::addr::parse_target_addr(&mapping.target).map_err(|_| {
+                let _ = crate::io::addr::TargetAddr::parse(&mapping.target).map_err(|_| {
                     TunnelError::Config(format!(
                         "tunnel '{}': invalid target address '{}' in mapping. Expected 'ip:port', 'hostname:port', or 'unix://path'",
                         tunnel.tag, mapping.target
@@ -383,8 +383,8 @@ impl ConfigLoader {
                 })?;
 
                 if mapping.protocol == crate::io::addr::L4Protocol::Udp
-                    && (crate::io::addr::is_uds_path(&mapping.listen)
-                        || crate::io::addr::is_uds_path(&mapping.target))
+                    && (crate::io::addr::TargetAddr::is_uds_path(&mapping.listen)
+                        || crate::io::addr::TargetAddr::is_uds_path(&mapping.target))
                 {
                     return Err(TunnelError::Config(format!(
                         "tunnel '{}': UDP mapping ('{}' -> '{}') cannot use 'unix://' domain socket addresses",
@@ -402,7 +402,7 @@ impl ConfigLoader {
                 }
 
                 if mapping.mode == crate::config::model::TunnelMode::Forward {
-                    let canonical_listen = crate::io::addr::parse_listen_addr(&mapping.listen)
+                    let canonical_listen = crate::io::addr::ListenAddr::parse(&mapping.listen)
                         .map(|a| a.to_string())
                         .unwrap_or_else(|_| mapping.listen.clone());
                     if !seen_forward_binds.insert((mapping.protocol, canonical_listen)) {
@@ -502,7 +502,7 @@ impl ConfigLoader {
                         )));
                     }
                     if let Some(ref iface) = dl.bind_interface {
-                        crate::platform::validate_bind_interface(iface)?;
+                        crate::platform::PlatformNet::validate_bind_interface(iface)?;
                     }
                     if let Some(ref proxy_url) = dl.proxy {
                         crate::dialer::proxy::ProxyConfig::parse(proxy_url)?;

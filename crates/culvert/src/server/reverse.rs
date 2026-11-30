@@ -9,7 +9,7 @@
 
 use crate::consts::{
     ACTIVATE_STREAM_PROMOTE, DEFAULT_RELAY_DRAIN_TIMEOUT, DEFAULT_SESSION_PAIR_TIMEOUT,
-    reverse_frame_timeout, reverse_grace_period, reverse_pool_soft_cap,
+    ReverseTiming,
 };
 use crate::control::{
     ControlMessage, FramedControlStream, SendCommitGate, SignalingChannel, SignalingConfig,
@@ -21,15 +21,16 @@ use crate::core::error::TunnelError;
 use crate::core::state::CoordinatorConfig;
 use crate::core::stream::{BoxFuture, TunnelStream};
 use crate::frontend;
-use crate::io::addr::{L4Protocol, MappingSpec, PeerAddr, TargetAddr, canonical_reverse_key};
+use crate::io::addr::{L4Protocol, MappingSpec, PeerAddr, TargetAddr};
 use crate::tunnel::reverse::{ReverseServerRunner, ReverseSignaler, ReverseVisitorWorkflow};
 use compact_str::{CompactString, format_compact};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -83,7 +84,7 @@ impl ReverseIdleTarget {
     }
 
     fn take_join(&self) -> Option<JoinHandle<CoordinatorSummary>> {
-        self.join.lock().ok().and_then(|mut guard| guard.take())
+        self.join.lock().take()
     }
 }
 
@@ -302,7 +303,7 @@ impl ReverseSessionHub {
             return Some((slot.coord.clone(), slot.current_generation()));
         }
         let target_addr = target?;
-        let key = canonical_reverse_key(protocol, &target_addr.to_string());
+        let key = MappingSpec::canonical_reverse_key(protocol, &target_addr.to_string());
         self.reverse_coordinators
             .get(key.as_str())
             .map(|entry| (entry.coord.clone(), entry.current_generation()))
@@ -363,7 +364,8 @@ impl ReverseSessionHub {
             };
             (slot, guard)
         } else {
-            let key = CompactString::from(canonical_reverse_key(protocol, listen_addr));
+            let key =
+                CompactString::from(MappingSpec::canonical_reverse_key(protocol, listen_addr));
             let workflow = ReverseVisitorWorkflow::new(
                 fallback_signaler,
                 heartbeat_interval,
@@ -408,7 +410,8 @@ impl ReverseSessionHub {
                 })
                 .is_some()
         } else {
-            let key = CompactString::from(canonical_reverse_key(protocol, listen_addr));
+            let key =
+                CompactString::from(MappingSpec::canonical_reverse_key(protocol, listen_addr));
             self.reverse_coordinators
                 .remove_if(&key, |_, current| {
                     current.coord.same_coordinator(&target.coord)
@@ -460,7 +463,8 @@ impl ReverseSessionHub {
                 }
             },
             None => {
-                let key = CompactString::from(canonical_reverse_key(protocol, listen_addr));
+                let key =
+                    CompactString::from(MappingSpec::canonical_reverse_key(protocol, listen_addr));
                 self.reverse_coordinators
                     .insert(key, Arc::clone(&guard.target));
                 guard.tunnel_id = None;
@@ -470,7 +474,7 @@ impl ReverseSessionHub {
 
     #[doc(hidden)]
     pub fn register_grace_listener(&self, protocol: L4Protocol, listen_addr: &str) -> GraceHandle {
-        let key = CompactString::from(canonical_reverse_key(protocol, listen_addr));
+        let key = CompactString::from(MappingSpec::canonical_reverse_key(protocol, listen_addr));
         let slot_id = self.next_grace_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(4);
         let closed_flag = Arc::new(AtomicBool::new(false));
@@ -503,7 +507,7 @@ impl ReverseSessionHub {
         mut payload: ReattachPayload,
         cancel_token: &CancellationToken,
     ) -> Result<(), ReattachPayload> {
-        let key = canonical_reverse_key(protocol, listen_addr);
+        let key = MappingSpec::canonical_reverse_key(protocol, listen_addr);
         loop {
             let (tx, closed_flag, closed_notify) = match self.grace_listeners.get(key.as_str()) {
                 Some(entry) => (
@@ -644,9 +648,13 @@ impl ReverseControlSession {
             return;
         }
 
-        let frame_timeout = reverse_frame_timeout(idle_timeout);
-        let mut fe = match frontend::bind(&MappingSpec::new(protocol, &listen_addr, &target_addr))
-            .await
+        let frame_timeout = ReverseTiming::frame_timeout(idle_timeout);
+        let mut fe = match frontend::FrontendRegistry::bind(&MappingSpec::new(
+            protocol,
+            &listen_addr,
+            &target_addr,
+        ))
+        .await
         {
             Ok(l) => l,
             Err(err) => {
@@ -684,7 +692,7 @@ impl ReverseControlSession {
             Arc::clone(&disconnect_notify),
         ));
 
-        let soft_cap = reverse_pool_soft_cap(pool_size);
+        let soft_cap = ReverseTiming::pool_soft_cap(pool_size);
         let (coord_target, mut coord_guard) = hub.register_or_join_coordinator(
             protocol,
             &listen_addr,
@@ -712,7 +720,7 @@ impl ReverseControlSession {
             return;
         }
 
-        let Ok(target_parsed) = crate::io::addr::parse_target_addr(&target_addr) else {
+        let Ok(target_parsed) = crate::io::addr::TargetAddr::parse(&target_addr) else {
             fe.shutdown().await;
             drop(fe);
             coord_guard.shutdown().await;
@@ -737,7 +745,7 @@ impl ReverseControlSession {
         let runner_cancel = cancel_token.child_token();
         let mut runner_handle = tokio::spawn(runner.run(runner_cancel.clone()));
 
-        let grace_period = reverse_grace_period(idle_timeout);
+        let grace_period = ReverseTiming::grace_period(idle_timeout);
         let mut grace_handle: Option<GraceHandle> = None;
         let mut grace_deadline: Option<Pin<Box<Sleep>>> = None;
 
@@ -943,7 +951,7 @@ impl ReverseControlSession {
                     .await?;
                 transport.stream.flush().await
             };
-            if tokio::time::timeout(reverse_frame_timeout(idle_timeout), write_fut)
+            if tokio::time::timeout(ReverseTiming::frame_timeout(idle_timeout), write_fut)
                 .await
                 .is_ok_and(|r| r.is_ok())
                 && let Some(sink) = sig_rx.event_sink()
@@ -975,7 +983,7 @@ impl ReverseControlSession {
         cancel_token: &CancellationToken,
     ) -> Option<(String, String, Option<usize>, L4Protocol, Option<String>)> {
         let deadline = Instant::now() + idle_timeout;
-        let frame_timeout = reverse_frame_timeout(idle_timeout);
+        let frame_timeout = ReverseTiming::frame_timeout(idle_timeout);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

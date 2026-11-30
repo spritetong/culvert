@@ -90,7 +90,7 @@ async fn test_e2e_server_uds_url_and_mappings() {
     let mut connected = false;
     for _ in 0..50 {
         if forward_listen_sock.exists()
-            && let Ok(mut client) = connect_uds(&forward_listen_sock).await
+            && let Ok(mut client) = PlatformUdsListener::connect(&forward_listen_sock).await
         {
             client.write_all(b"hello backend").await.unwrap();
             client.flush().await.unwrap();
@@ -181,7 +181,7 @@ async fn test_e2e_reverse_mapping_uds() {
     let mut connected = false;
     for _ in 0..50 {
         if rev_external_sock.exists()
-            && let Ok(mut visitor) = connect_uds(&rev_external_sock).await
+            && let Ok(mut visitor) = PlatformUdsListener::connect(&rev_external_sock).await
         {
             visitor.write_all(b"ping reverse").await.unwrap();
             visitor.flush().await.unwrap();
@@ -287,7 +287,7 @@ async fn test_e2e_server_ws_unix_with_query_path() {
     let mut connected = false;
     for _ in 0..50 {
         if fwd_listen_sock.exists()
-            && let Ok(mut visitor) = connect_uds(&fwd_listen_sock).await
+            && let Ok(mut visitor) = PlatformUdsListener::connect(&fwd_listen_sock).await
             && visitor.write_all(b"ping").await.is_ok()
             && visitor.flush().await.is_ok()
         {

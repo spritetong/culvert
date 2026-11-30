@@ -108,6 +108,22 @@ impl MappingSpec {
     pub fn udp(listen: impl Into<String>, target: impl Into<String>) -> Self {
         Self::new(L4Protocol::Udp, listen, target)
     }
+
+    /// Derives a canonical key for matching reverse listener inbound pools.
+    ///
+    /// The client puts its `listen` address into the pre-warm target header while
+    /// the server registers the coordinator under `(protocol, listen_addr)` from
+    /// `RegisterReverse`. Normalizing both keeps IPv4/IPv6/UDS spellings aligned,
+    /// and prefixing by protocol lets TCP and UDP reverse listeners coexist on
+    /// the same port without cross-talk.
+    pub fn canonical_reverse_key(protocol: L4Protocol, addr: &str) -> String {
+        let s = addr.trim();
+        let normalized = match ListenAddr::parse(s) {
+            Ok(target) => target.to_string(),
+            Err(_) => s.to_string(),
+        };
+        format!("{}:{}", protocol, normalized)
+    }
 }
 
 /// Neutral address representing an inbound or outbound peer.
@@ -160,8 +176,8 @@ impl std::str::FromStr for PeerAddr {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Ok(sa) = s.parse::<SocketAddr>() {
             Ok(Self::Socket(sa))
-        } else if is_uds_path(s) {
-            Ok(Self::Path(normalize_uds_path(s)))
+        } else if TargetAddr::is_uds_path(s) {
+            Ok(Self::Path(TargetAddr::normalize_uds_path(s)))
         } else {
             Ok(Self::P2p(s.to_string()))
         }
@@ -172,8 +188,8 @@ impl From<&str> for PeerAddr {
     fn from(s: &str) -> Self {
         if let Ok(sa) = s.parse::<SocketAddr>() {
             Self::Socket(sa)
-        } else if is_uds_path(s) {
-            Self::Path(normalize_uds_path(s))
+        } else if TargetAddr::is_uds_path(s) {
+            Self::Path(TargetAddr::normalize_uds_path(s))
         } else {
             Self::P2p(s.to_string())
         }
@@ -184,8 +200,8 @@ impl From<String> for PeerAddr {
     fn from(s: String) -> Self {
         if let Ok(sa) = s.parse::<SocketAddr>() {
             Self::Socket(sa)
-        } else if is_uds_path(&s) {
-            Self::Path(normalize_uds_path(&s))
+        } else if TargetAddr::is_uds_path(&s) {
+            Self::Path(TargetAddr::normalize_uds_path(&s))
         } else {
             Self::P2p(s)
         }
@@ -241,98 +257,88 @@ impl std::fmt::Display for ListenAddr {
     }
 }
 
-/// Checks if a given address string represents a Unix Domain Socket path or URL.
-/// Supports "unix://path", "ws+unix://path", and "wss+unix://path".
-pub fn is_uds_path(s: &str) -> bool {
-    let trimmed = s.trim();
-    trimmed.starts_with("unix://")
-        || trimmed.starts_with("ws+unix://")
-        || trimmed.starts_with("wss+unix://")
-}
+impl TargetAddr {
+    /// Checks if a given address string represents a Unix Domain Socket path or URL.
+    /// Supports "unix://path", "ws+unix://path", and "wss+unix://path".
+    pub fn is_uds_path(s: &str) -> bool {
+        let trimmed = s.trim();
+        trimmed.starts_with("unix://")
+            || trimmed.starts_with("ws+unix://")
+            || trimmed.starts_with("wss+unix://")
+    }
 
-/// Normalizes a UDS path or URL string into a standard OS filesystem PathBuf.
-pub fn normalize_uds_path(s: &str) -> PathBuf {
-    let trimmed = s.trim();
-    let rest = if let Some(stripped) = trimmed.strip_prefix("unix://") {
-        stripped
-    } else if let Some(stripped) = trimmed.strip_prefix("ws+unix://") {
-        stripped
-    } else if let Some(stripped) = trimmed.strip_prefix("wss+unix://") {
-        stripped
-    } else {
-        trimmed
-    };
+    /// Normalizes a UDS path or URL string into a standard OS filesystem PathBuf.
+    pub fn normalize_uds_path(s: &str) -> PathBuf {
+        let trimmed = s.trim();
+        let rest = if let Some(stripped) = trimmed.strip_prefix("unix://") {
+            stripped
+        } else if let Some(stripped) = trimmed.strip_prefix("ws+unix://") {
+            stripped
+        } else if let Some(stripped) = trimmed.strip_prefix("wss+unix://") {
+            stripped
+        } else {
+            trimmed
+        };
 
-    let path_only = if let Some(q_idx) = rest.find('?') {
-        &rest[..q_idx]
-    } else {
-        rest
-    };
+        let path_only = if let Some(q_idx) = rest.find('?') {
+            &rest[..q_idx]
+        } else {
+            rest
+        };
 
-    // If path begins with "/C:..." on Windows or if drive letter follows leading slash,
-    // strip the leading slash so PathBuf recognizes the drive letter.
-    let normalized_str = if path_only.starts_with('/') && path_only.len() >= 3 {
-        let b = path_only.as_bytes();
-        if b[1].is_ascii_alphabetic() && b[2] == b':' {
-            &path_only[1..]
+        // If path begins with "/C:..." on Windows or if drive letter follows leading slash,
+        // strip the leading slash so PathBuf recognizes the drive letter.
+        let normalized_str = if path_only.starts_with('/') && path_only.len() >= 3 {
+            let b = path_only.as_bytes();
+            if b[1].is_ascii_alphabetic() && b[2] == b':' {
+                &path_only[1..]
+            } else {
+                path_only
+            }
         } else {
             path_only
-        }
-    } else {
-        path_only
-    };
+        };
 
-    PathBuf::from(normalized_str)
-}
-
-/// Helper to validate if a string conforms to a valid hostname / domain name.
-fn is_valid_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 {
-        return false;
+        PathBuf::from(normalized_str)
     }
-    for label in host.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return false;
-        }
-        if label.starts_with('-') || label.ends_with('-') {
-            return false;
-        }
-        if !label
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return false;
-        }
-    }
-    true
-}
 
-/// Parses a target address string supporting three formats:
-/// 1. `ip:port` (e.g. 127.0.0.1:8080, [::1]:8080)
-/// 2. `hostname:port` (e.g. localhost:8080, example.com:443)
-/// 3. `unix://path` (e.g. unix:///run/tunnel.sock, unix://C:/temp/tunnel.sock)
-///
-/// Port number cannot be omitted for IP and hostname addresses. Target addresses must specify a host.
-pub fn parse_target_addr(target_str: &str) -> Result<TargetAddr, TunnelError> {
-    let target_str = target_str.trim();
-    if target_str.starts_with("unix://") {
-        let path = normalize_uds_path(target_str);
-        if path.as_os_str().is_empty() {
+    /// Helper to validate if a string conforms to a valid hostname / domain name.
+    fn is_valid_hostname(host: &str) -> bool {
+        if host.is_empty() || host.len() > 253 {
+            return false;
+        }
+        for label in host.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return false;
+            }
+            if label.starts_with('-') || label.ends_with('-') {
+                return false;
+            }
+            if !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn parse_host_port<'a>(
+        raw: &'a str,
+        kind: &str,
+        expected: &str,
+    ) -> Result<Result<SocketAddr, (&'a str, u16)>, TunnelError> {
+        let Some((host, port_str)) = raw.rsplit_once(':') else {
             return Err(TunnelError::Config(format!(
-                "Invalid target UDS path: {}",
-                target_str
+                "Invalid {kind} address '{raw}'. Expected {expected}"
             )));
-        }
-        return Ok(TargetAddr::Path(path));
-    }
+        };
 
-    // Must be ip:port or hostname:port. Port number cannot be omitted.
-    if let Some((host, port_str)) = target_str.rsplit_once(':') {
         let is_bracketed = host.starts_with('[') && host.ends_with(']');
         if host.contains(':') && !is_bracketed {
             return Err(TunnelError::Config(format!(
-                "Invalid target address '{}'. IPv6 addresses with port must be enclosed in brackets (e.g. '[::1]:8080')",
-                target_str
+                "Invalid {kind} address '{raw}'. IPv6 addresses with port must be enclosed in brackets (e.g. '[::1]:8080')"
             )));
         }
 
@@ -344,141 +350,128 @@ pub fn parse_target_addr(target_str: &str) -> Result<TargetAddr, TunnelError> {
 
         if clean_host.is_empty() {
             return Err(TunnelError::Config(format!(
-                "Invalid target address '{}': missing host. Target must be 'ip:port', 'hostname:port', or 'unix://path'",
-                target_str
+                "Invalid {kind} address '{raw}': missing host"
             )));
         }
 
         let port = port_str.parse::<u16>().map_err(|_| {
             TunnelError::Config(format!(
-                "Invalid target address '{}': invalid port '{}'",
-                target_str, port_str
+                "Invalid {kind} address '{raw}': invalid port '{port_str}'"
             ))
         })?;
 
         if port == 0 {
             return Err(TunnelError::Config(format!(
-                "Invalid target address '{}': port must not be 0",
-                target_str
+                "Invalid {kind} address '{raw}': port must not be 0"
             )));
         }
 
         if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
-            return Ok(TargetAddr::Ip(std::net::SocketAddr::new(ip, port)));
-        } else if is_valid_hostname(clean_host) {
-            return Ok(TargetAddr::Domain(clean_host.to_string(), port));
-        }
-    }
-
-    Err(TunnelError::Config(format!(
-        "Invalid target address '{}'. Expected 'ip:port', 'hostname:port', or 'unix://path'",
-        target_str
-    )))
-}
-
-/// Parses a listen address string supporting four formats:
-/// 1. `:port` (Dual-stack IPv6/IPv4, e.g. `:8080`)
-/// 2. `addr:port` (OS-default configuration for IP, e.g. `127.0.0.1:8080`, `[::1]:8080`, `0.0.0.0:8080`)
-/// 3. `hostname:port` (OS-default configuration, e.g. `localhost:8080`)
-/// 4. `unix://path` (Unix domain socket path)
-///
-/// Port number cannot be omitted for non-UDS addresses.
-pub fn parse_listen_addr(listen_str: &str) -> Result<ListenAddr, TunnelError> {
-    let listen_str = listen_str.trim();
-    if listen_str.starts_with("unix://") {
-        let path = normalize_uds_path(listen_str);
-        if path.as_os_str().is_empty() {
-            return Err(TunnelError::Config(format!(
-                "Invalid listen UDS path: {}",
-                listen_str
-            )));
-        }
-        return Ok(ListenAddr::Path(path));
-    }
-
-    // Dual-stack ":port" format
-    if let Some(port_str) = listen_str.strip_prefix(':') {
-        let port = port_str.parse::<u16>().map_err(|_| {
-            TunnelError::Config(format!(
-                "Invalid listen address '{}': invalid port '{}'",
-                listen_str, port_str
-            ))
-        })?;
-
-        if port == 0 {
-            return Err(TunnelError::Config(format!(
-                "Invalid listen address '{}': port must not be 0",
-                listen_str
-            )));
-        }
-
-        return Ok(ListenAddr::DualStack(port));
-    }
-
-    // Must be ip:port or hostname:port. Port number cannot be omitted.
-    if let Some((host, port_str)) = listen_str.rsplit_once(':') {
-        let is_bracketed = host.starts_with('[') && host.ends_with(']');
-        if host.contains(':') && !is_bracketed {
-            return Err(TunnelError::Config(format!(
-                "Invalid listen address '{}'. IPv6 addresses with port must be enclosed in brackets (e.g. '[::1]:8080')",
-                listen_str
-            )));
-        }
-
-        let clean_host = if is_bracketed {
-            &host[1..host.len() - 1]
+            Ok(Ok(SocketAddr::new(ip, port)))
+        } else if Self::is_valid_hostname(clean_host) {
+            Ok(Err((clean_host, port)))
         } else {
-            host
-        };
-
-        if clean_host.is_empty() {
-            return Err(TunnelError::Config(format!(
-                "Invalid listen address '{}': missing host",
-                listen_str
-            )));
-        }
-
-        let port = port_str.parse::<u16>().map_err(|_| {
-            TunnelError::Config(format!(
-                "Invalid listen address '{}': invalid port '{}'",
-                listen_str, port_str
-            ))
-        })?;
-
-        if port == 0 {
-            return Err(TunnelError::Config(format!(
-                "Invalid listen address '{}': port must not be 0",
-                listen_str
-            )));
-        }
-
-        if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
-            return Ok(ListenAddr::Ip(std::net::SocketAddr::new(ip, port)));
-        } else if is_valid_hostname(clean_host) {
-            return Ok(ListenAddr::Domain(clean_host.to_string(), port));
+            Err(TunnelError::Config(format!(
+                "Invalid {kind} address '{raw}'. Expected {expected}"
+            )))
         }
     }
 
-    Err(TunnelError::Config(format!(
-        "Invalid listen address '{}'. Expected ':port', 'ip:port', 'hostname:port', or 'unix://path'",
-        listen_str
-    )))
+    /// Parses a target address string supporting three formats:
+    /// 1. `ip:port` (e.g. 127.0.0.1:8080, [::1]:8080)
+    /// 2. `hostname:port` (e.g. localhost:8080, example.com:443)
+    /// 3. `unix://path` (e.g. unix:///run/tunnel.sock, unix://C:/temp/tunnel.sock)
+    ///
+    /// Port number cannot be omitted for IP and hostname addresses. Target addresses must specify a host.
+    pub fn parse(target_str: &str) -> Result<Self, TunnelError> {
+        let target_str = target_str.trim();
+        if target_str.starts_with("unix://") {
+            let path = Self::normalize_uds_path(target_str);
+            if path.as_os_str().is_empty() {
+                return Err(TunnelError::Config(format!(
+                    "Invalid target UDS path: {}",
+                    target_str
+                )));
+            }
+            return Ok(Self::Path(path));
+        }
+
+        match Self::parse_host_port(
+            target_str,
+            "target",
+            "'ip:port', 'hostname:port', or 'unix://path'",
+        )? {
+            Ok(sa) => Ok(Self::Ip(sa)),
+            Err((host, port)) => Ok(Self::Domain(host.to_string(), port)),
+        }
+    }
 }
 
-/// Derives a canonical key for matching reverse listener inbound pools.
-///
-/// The client puts its `listen` address into the pre-warm target header while
-/// the server registers the coordinator under `(protocol, listen_addr)` from
-/// `RegisterReverse`. Normalizing both keeps IPv4/IPv6/UDS spellings aligned,
-/// and prefixing by protocol lets TCP and UDP reverse listeners coexist on
-/// the same port without cross-talk.
-pub fn canonical_reverse_key(protocol: L4Protocol, addr: &str) -> String {
-    let s = addr.trim();
-    let normalized = match parse_listen_addr(s) {
-        Ok(target) => target.to_string(),
-        Err(_) => s.to_string(),
-    };
-    format!("{}:{}", protocol, normalized)
+impl std::str::FromStr for TargetAddr {
+    type Err = TunnelError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl ListenAddr {
+    /// Parses a listen address string supporting four formats:
+    /// 1. `:port` (Dual-stack IPv6/IPv4, e.g. `:8080`)
+    /// 2. `addr:port` (OS-default configuration for IP, e.g. `127.0.0.1:8080`, `[::1]:8080`, `0.0.0.0:8080`)
+    /// 3. `hostname:port` (OS-default configuration, e.g. `localhost:8080`)
+    /// 4. `unix://path` (Unix domain socket path)
+    ///
+    /// Port number cannot be omitted for non-UDS addresses.
+    pub fn parse(listen_str: &str) -> Result<Self, TunnelError> {
+        let listen_str = listen_str.trim();
+        if listen_str.starts_with("unix://") {
+            let path = TargetAddr::normalize_uds_path(listen_str);
+            if path.as_os_str().is_empty() {
+                return Err(TunnelError::Config(format!(
+                    "Invalid listen UDS path: {}",
+                    listen_str
+                )));
+            }
+            return Ok(Self::Path(path));
+        }
+
+        // Dual-stack ":port" format
+        if let Some(port_str) = listen_str.strip_prefix(':') {
+            let port = port_str.parse::<u16>().map_err(|_| {
+                TunnelError::Config(format!(
+                    "Invalid listen address '{}': invalid port '{}'",
+                    listen_str, port_str
+                ))
+            })?;
+
+            if port == 0 {
+                return Err(TunnelError::Config(format!(
+                    "Invalid listen address '{}': port must not be 0",
+                    listen_str
+                )));
+            }
+
+            return Ok(Self::DualStack(port));
+        }
+
+        match TargetAddr::parse_host_port(
+            listen_str,
+            "listen",
+            "':port', 'ip:port', 'hostname:port', or 'unix://path'",
+        )? {
+            Ok(sa) => Ok(Self::Ip(sa)),
+            Err((host, port)) => Ok(Self::Domain(host.to_string(), port)),
+        }
+    }
+}
+
+impl std::str::FromStr for ListenAddr {
+    type Err = TunnelError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
 }
 
 #[cfg(test)]
@@ -549,66 +542,66 @@ mod tests {
 
     #[test]
     fn test_parse_listen_and_target_addr_dual_stack_and_formats() {
-        let l1 = parse_listen_addr(":8080").unwrap();
+        let l1 = ListenAddr::parse(":8080").unwrap();
         assert_eq!(l1, ListenAddr::DualStack(8080));
         assert_eq!(l1.to_string(), ":8080");
 
         // Target parser strictly rejects :port format
-        assert!(parse_target_addr(":8080").is_err());
+        assert!(TargetAddr::parse(":8080").is_err());
 
-        let t1 = parse_target_addr("127.0.0.1:8080").unwrap();
+        let t1 = TargetAddr::parse("127.0.0.1:8080").unwrap();
         assert_eq!(t1, TargetAddr::Ip("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(t1.to_string(), "127.0.0.1:8080");
 
-        let l2 = parse_listen_addr("127.0.0.1:8080").unwrap();
+        let l2 = ListenAddr::parse("127.0.0.1:8080").unwrap();
         assert_eq!(l2, ListenAddr::Ip("127.0.0.1:8080".parse().unwrap()));
 
-        let l3 = parse_listen_addr("[::1]:8080").unwrap();
+        let l3 = ListenAddr::parse("[::1]:8080").unwrap();
         assert_eq!(l3, ListenAddr::Ip("[::1]:8080".parse().unwrap()));
 
-        let l4 = parse_listen_addr("localhost:8080").unwrap();
+        let l4 = ListenAddr::parse("localhost:8080").unwrap();
         assert_eq!(l4, ListenAddr::Domain("localhost".to_string(), 8080));
 
-        let l5 = parse_listen_addr("unix:///tmp/test.sock").unwrap();
+        let l5 = ListenAddr::parse("unix:///tmp/test.sock").unwrap();
         assert!(matches!(l5, ListenAddr::Path(_)));
 
         // Zero and invalid ports are rejected
-        assert!(parse_listen_addr(":0").is_err());
-        assert!(parse_listen_addr(":99999").is_err());
-        assert!(parse_listen_addr(":abc").is_err());
-        assert!(parse_target_addr(":0").is_err());
+        assert!(ListenAddr::parse(":0").is_err());
+        assert!(ListenAddr::parse(":99999").is_err());
+        assert!(ListenAddr::parse(":abc").is_err());
+        assert!(TargetAddr::parse(":0").is_err());
     }
 
     #[test]
     fn test_canonical_reverse_key() {
         assert_eq!(
-            canonical_reverse_key(L4Protocol::Tcp, "0.0.0.0:9090"),
+            MappingSpec::canonical_reverse_key(L4Protocol::Tcp, "0.0.0.0:9090"),
             "tcp:0.0.0.0:9090"
         );
         assert_eq!(
-            canonical_reverse_key(L4Protocol::Udp, "0.0.0.0:9090"),
+            MappingSpec::canonical_reverse_key(L4Protocol::Udp, "0.0.0.0:9090"),
             "udp:0.0.0.0:9090"
         );
         assert_ne!(
-            canonical_reverse_key(L4Protocol::Tcp, "127.0.0.1:9090"),
-            canonical_reverse_key(L4Protocol::Udp, "127.0.0.1:9090")
+            MappingSpec::canonical_reverse_key(L4Protocol::Tcp, "127.0.0.1:9090"),
+            MappingSpec::canonical_reverse_key(L4Protocol::Udp, "127.0.0.1:9090")
         );
         assert_eq!(
-            canonical_reverse_key(L4Protocol::Tcp, "127.0.0.1:9090"),
+            MappingSpec::canonical_reverse_key(L4Protocol::Tcp, "127.0.0.1:9090"),
             "tcp:127.0.0.1:9090"
         );
         assert_ne!(
-            canonical_reverse_key(L4Protocol::Tcp, "127.0.0.1:9090"),
-            canonical_reverse_key(L4Protocol::Tcp, "127.0.0.2:9090")
+            MappingSpec::canonical_reverse_key(L4Protocol::Tcp, "127.0.0.1:9090"),
+            MappingSpec::canonical_reverse_key(L4Protocol::Tcp, "127.0.0.2:9090")
         );
         assert_eq!(
-            canonical_reverse_key(L4Protocol::Tcp, "[::1]:9090"),
+            MappingSpec::canonical_reverse_key(L4Protocol::Tcp, "[::1]:9090"),
             "tcp:[::1]:9090"
         );
-        let uds_a = canonical_reverse_key(L4Protocol::Tcp, "unix:///tmp/sock");
+        let uds_a = MappingSpec::canonical_reverse_key(L4Protocol::Tcp, "unix:///tmp/sock");
         assert!(uds_a.starts_with("tcp:unix://"));
         let uds_path = uds_a.strip_prefix("tcp:").unwrap();
-        let uds_b = canonical_reverse_key(L4Protocol::Tcp, uds_path);
+        let uds_b = MappingSpec::canonical_reverse_key(L4Protocol::Tcp, uds_path);
         assert_eq!(uds_a, uds_b);
     }
 }

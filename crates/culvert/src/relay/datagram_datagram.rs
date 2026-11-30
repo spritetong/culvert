@@ -215,7 +215,7 @@ impl ClosingStage for DatagramDatagramClosing {
         let relay = self.relay.take();
         let reason = self.reason;
 
-        super::run_closing(
+        super::RelayDrain::run(
             relay,
             reason,
             |r, cx| r.poll_step_inner(cx, true),

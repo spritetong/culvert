@@ -19,37 +19,42 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 static ACTIVITY_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
-/// Monotonic millisecond clock shared by every stream activity tracker and heartbeat loop.
-///
-/// Uses `Instant` rather than wall-clock time so NTP adjustments cannot move a
-/// connection's liveness deadline backwards.
-#[inline]
-pub fn activity_now_ms() -> u64 {
-    ACTIVITY_ORIGIN
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis() as u64
-}
+/// Shared monotonic activity clock and heartbeat timing evaluation for tunnel streams.
+pub struct StreamActivity;
 
-/// Heartbeat decision for one stream at one tick.
-///
-/// Returns `(send_probe, expired)`. A transport without an activity clock keeps
-/// its old behaviour: probes are still driven (for local liveness checks) but no
-/// idle deadline is applied by the caller.
-#[inline]
-pub fn heartbeat_timing(
-    activity: Option<u64>,
-    now_ms: u64,
-    heartbeat_interval: Duration,
-    idle_timeout: Duration,
-) -> (bool, bool) {
-    match activity {
-        None => (true, false),
-        Some(last) => {
-            let elapsed = now_ms.saturating_sub(last);
-            let hb_ms = heartbeat_interval.as_millis().max(1) as u64;
-            let idle_ms = idle_timeout.as_millis().max(1) as u64;
-            (elapsed >= hb_ms, elapsed >= idle_ms)
+impl StreamActivity {
+    /// Monotonic millisecond clock shared by every stream activity tracker and heartbeat loop.
+    ///
+    /// Uses `Instant` rather than wall-clock time so NTP adjustments cannot move a
+    /// connection's liveness deadline backwards.
+    #[inline]
+    pub fn now_ms() -> u64 {
+        ACTIVITY_ORIGIN
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+
+    /// Heartbeat decision for one stream at one tick.
+    ///
+    /// Returns `(send_probe, expired)`. A transport without an activity clock keeps
+    /// its old behaviour: probes are still driven (for local liveness checks) but no
+    /// idle deadline is applied by the caller.
+    #[inline]
+    pub fn heartbeat_timing(
+        activity: Option<u64>,
+        now_ms: u64,
+        heartbeat_interval: Duration,
+        idle_timeout: Duration,
+    ) -> (bool, bool) {
+        match activity {
+            None => (true, false),
+            Some(last) => {
+                let elapsed = now_ms.saturating_sub(last);
+                let hb_ms = heartbeat_interval.as_millis().max(1) as u64;
+                let idle_ms = idle_timeout.as_millis().max(1) as u64;
+                (elapsed >= hb_ms, elapsed >= idle_ms)
+            }
         }
     }
 }
@@ -292,21 +297,24 @@ mod tests {
 
         // Recent TX or RX: no probe, no deadline.
         assert_eq!(
-            heartbeat_timing(Some(now - 1_000), now, hb, idle),
+            StreamActivity::heartbeat_timing(Some(now - 1_000), now, hb, idle),
             (false, false)
         );
         // Genuinely idle: one probe, still alive.
         assert_eq!(
-            heartbeat_timing(Some(now - 6_000), now, hb, idle),
+            StreamActivity::heartbeat_timing(Some(now - 6_000), now, hb, idle),
             (true, false)
         );
         // Silent past the idle deadline: expire.
         assert_eq!(
-            heartbeat_timing(Some(now - 31_000), now, hb, idle),
+            StreamActivity::heartbeat_timing(Some(now - 31_000), now, hb, idle),
             (true, true)
         );
         // Transports without an activity clock keep driving local checks only.
-        assert_eq!(heartbeat_timing(None, now, hb, idle), (true, false));
+        assert_eq!(
+            StreamActivity::heartbeat_timing(None, now, hb, idle),
+            (true, false)
+        );
     }
 
     #[tokio::test]

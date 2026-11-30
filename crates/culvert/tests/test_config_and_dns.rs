@@ -529,48 +529,47 @@ tunnels:
 
 #[test]
 fn test_mapping_address_three_formats() {
-    use culvert::io::addr::parse_target_addr;
-    use culvert::transport::TargetAddr;
+    use culvert::io::addr::TargetAddr;
 
     // 1. ip:port (port is required)
-    let t1 = parse_target_addr("127.0.0.1:8080").unwrap();
+    let t1 = TargetAddr::parse("127.0.0.1:8080").unwrap();
     assert_eq!(t1, TargetAddr::Ip("127.0.0.1:8080".parse().unwrap()));
 
-    let t2 = parse_target_addr("[::1]:8080").unwrap();
+    let t2 = TargetAddr::parse("[::1]:8080").unwrap();
     assert_eq!(t2, TargetAddr::Ip("[::1]:8080".parse().unwrap()));
 
     // Port cannot be omitted for IP addresses
-    assert!(parse_target_addr("127.0.0.1").is_err());
-    assert!(parse_target_addr("::1").is_err());
-    assert!(parse_target_addr("[::1]").is_err());
+    assert!(TargetAddr::parse("127.0.0.1").is_err());
+    assert!(TargetAddr::parse("::1").is_err());
+    assert!(TargetAddr::parse("[::1]").is_err());
 
     // 2. hostname:port (port is required)
-    let t3 = parse_target_addr("localhost:8080").unwrap();
+    let t3 = TargetAddr::parse("localhost:8080").unwrap();
     assert_eq!(t3, TargetAddr::Domain("localhost".to_string(), 8080));
 
-    let t4 = parse_target_addr("example.com:443").unwrap();
+    let t4 = TargetAddr::parse("example.com:443").unwrap();
     assert_eq!(t4, TargetAddr::Domain("example.com".to_string(), 443));
 
     // Port cannot be omitted for hostnames
-    assert!(parse_target_addr("localhost").is_err());
-    assert!(parse_target_addr("example.com").is_err());
+    assert!(TargetAddr::parse("localhost").is_err());
+    assert!(TargetAddr::parse("example.com").is_err());
 
     // 3. unix://path
-    let t5 = parse_target_addr("unix:///run/tunnel.sock").unwrap();
+    let t5 = TargetAddr::parse("unix:///run/tunnel.sock").unwrap();
     assert_eq!(
         t5,
         TargetAddr::Path(std::path::PathBuf::from("/run/tunnel.sock"))
     );
 
-    let t6 = parse_target_addr("unix://./local.sock").unwrap();
+    let t6 = TargetAddr::parse("unix://./local.sock").unwrap();
     assert_eq!(
         t6,
         TargetAddr::Path(std::path::PathBuf::from("./local.sock"))
     );
 
     // Rejections: UDS without unix:// prefix must be rejected to prevent hostname conflict
-    assert!(parse_target_addr("/run/tunnel.sock").is_err());
-    assert!(parse_target_addr(r"C:\temp\tunnel.sock").is_err());
+    assert!(TargetAddr::parse("/run/tunnel.sock").is_err());
+    assert!(TargetAddr::parse(r"C:\temp\tunnel.sock").is_err());
 }
 
 #[test]

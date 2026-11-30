@@ -6,13 +6,13 @@
 //! backend streams, activates pooled streams with `0xA5`/`0xAC`, and runs `ChannelRelay`.
 //! All comments and docstrings must be in English.
 
-use crate::consts::{POOL_ACQUIRE_TIMEOUT, reverse_ack_timeout};
+use crate::consts::{POOL_ACQUIRE_TIMEOUT, ReverseTiming};
 use crate::core::error::TaskError;
 use crate::core::error::TunnelError;
 use crate::core::stage::{ConnectingContext, TaskWorkflow};
 use crate::io::addr::{L4Protocol, TargetAddr};
 use crate::io::channel::IoChannel;
-use crate::pool::activation::activate_and_verify_stream;
+use crate::pool::activation::ActivationHeader;
 use crate::relay::{ChannelRelay, RelayCounters};
 use crate::transport::TransportConnector;
 use std::future::Future;
@@ -85,7 +85,7 @@ impl ForwardWorkflow {
         if let Some(timeout) = self.ack_timeout_override {
             return timeout;
         }
-        reverse_ack_timeout(self.idle_timeout)
+        ReverseTiming::ack_timeout(self.idle_timeout)
     }
 
     /// Enables requesting/consuming pooled transports from `Coordinator` `Idle` tasks & `DialDriver`.
@@ -174,14 +174,14 @@ impl ForwardWorkflow {
 
     async fn activate_or_fallback(
         &self,
-        ctx: &ConnectingContext<'_>,
+        ctx: &mut ConnectingContext<'_>,
         mut transport: crate::core::state::PooledTransport,
         target: &TargetAddr,
         protocol: L4Protocol,
         ack_timeout: Duration,
         context_label: &str,
     ) -> Result<IoChannel, TaskError> {
-        match activate_and_verify_stream(
+        match ActivationHeader::activate_and_verify_stream(
             &mut *transport.stream,
             Some(target),
             protocol,
@@ -207,7 +207,7 @@ impl ForwardWorkflow {
 
     async fn fallback_after_pool_failure(
         &self,
-        ctx: &ConnectingContext<'_>,
+        ctx: &mut ConnectingContext<'_>,
         target: &TargetAddr,
         protocol: L4Protocol,
         ack_timeout: Duration,
@@ -217,9 +217,14 @@ impl ForwardWorkflow {
         }
         if self.pooled {
             let mut retry = ctx.request_transport(self.acquire_timeout).await?;
-            activate_and_verify_stream(&mut *retry.stream, Some(target), protocol, ack_timeout)
-                .await
-                .map_err(|e| TaskError::StageFailed(e.to_string()))?;
+            ActivationHeader::activate_and_verify_stream(
+                &mut *retry.stream,
+                Some(target),
+                protocol,
+                ack_timeout,
+            )
+            .await
+            .map_err(|e| TaskError::StageFailed(e.to_string()))?;
             return Ok(IoChannel::from_boxed_stream(retry.stream));
         }
         Err(TaskError::StageFailed(

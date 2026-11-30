@@ -6,7 +6,7 @@
 //! All comments and docstrings must be in English.
 
 use ahash::AHashMap;
-use bytes::Bytes;
+use bytes::BytesMut;
 use parking_lot::Mutex;
 use reusable_future::ReusableFutureRef;
 use std::io;
@@ -23,40 +23,14 @@ use crate::consts::{
     ACCEPTED_STREAM_QUEUE_SIZE, MAX_UDP_DATAGRAM_SIZE, MAX_UDP_SESSIONS, UDP_SESSION_CHANNEL_SIZE,
     UDP_SESSION_QUEUE_MAX_BYTES,
 };
-use crate::frontend::{
-    AcceptBackoff, Frontend, FrontendAccept, FrontendFactory, FrontendOutput,
-    is_unrecoverable_io_error,
-};
-use crate::io::addr::{L4Protocol, ListenAddr, MappingSpec, PeerAddr, parse_listen_addr};
+use crate::frontend::{AcceptBackoff, Frontend, FrontendAccept, FrontendFactory, FrontendOutput};
+use crate::io::addr::{L4Protocol, ListenAddr, MappingSpec, PeerAddr};
 use crate::io::channel::{Datagram, DatagramIo, FlowKey, IoChannel};
 use crate::io::error::TunnelError;
 use crate::io::stream::BoxFuture;
 
 /// Session table mapping client `SocketAddr` -> `(flow_id, inbound_sender)`.
 type UdpSessionMap = AHashMap<SocketAddr, (u64, mpsc::Sender<Datagram>, Arc<AtomicUsize>)>;
-
-fn try_reserve_session_bytes(queued: &AtomicUsize, amount: usize) -> bool {
-    queued
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            current
-                .checked_add(amount)
-                .filter(|next| *next <= UDP_SESSION_QUEUE_MAX_BYTES)
-        })
-        .is_ok()
-}
-
-fn release_session_bytes(queued: &AtomicUsize, amount: usize) {
-    let result = queued.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-        current.checked_sub(amount)
-    });
-    debug_assert!(result.is_ok(), "UDP session byte accounting underflow");
-}
-
-/// Process-wide semaphore bounding active UDP peer flows across all listeners.
-fn udp_session_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
-    static LIMIT: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    LIMIT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_UDP_SESSIONS)))
-}
 
 /// Registered frontend factory for UDP port mappings.
 pub struct UdpFrontendFactory;
@@ -86,29 +60,54 @@ pub struct UdpFrontend {
     recv_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-async fn handle_udp_recv_error(
-    err: io::Error,
-    backoff: &mut AcceptBackoff,
-    accept_tx: &mpsc::Sender<FrontendOutput>,
-    cancel: &CancellationToken,
-) -> std::ops::ControlFlow<()> {
-    if cancel.is_cancelled() {
-        return std::ops::ControlFlow::Break(());
+impl UdpFrontend {
+    fn try_reserve_session_bytes(queued: &AtomicUsize, amount: usize) -> bool {
+        queued
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current
+                    .checked_add(amount)
+                    .filter(|next| *next <= UDP_SESSION_QUEUE_MAX_BYTES)
+            })
+            .is_ok()
     }
-    if is_unrecoverable_io_error(&err) {
-        tracing::error!(error = %err, "UDP frontend recv_from failed permanently");
-        let _ = accept_tx
-            .send(Err(TunnelError::Io(err)))
-            .cancel_with(cancel)
-            .await;
-        return std::ops::ControlFlow::Break(());
+
+    fn release_session_bytes(queued: &AtomicUsize, amount: usize) {
+        let result = queued.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current.checked_sub(amount)
+        });
+        debug_assert!(result.is_ok(), "UDP session byte accounting underflow");
     }
-    let delay = backoff.next_delay();
-    tracing::debug!(error = %err, backoff = ?delay, "UDP frontend recv_from error; backing off");
-    if backoff.sleep_cancel(delay, cancel).await {
-        std::ops::ControlFlow::Continue(())
-    } else {
-        std::ops::ControlFlow::Break(())
+
+    /// Process-wide semaphore bounding active UDP peer flows across all listeners.
+    fn session_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+        static LIMIT: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+        LIMIT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_UDP_SESSIONS)))
+    }
+
+    async fn handle_recv_error(
+        err: io::Error,
+        backoff: &mut AcceptBackoff,
+        accept_tx: &mpsc::Sender<FrontendOutput>,
+        cancel: &CancellationToken,
+    ) -> std::ops::ControlFlow<()> {
+        if cancel.is_cancelled() {
+            return std::ops::ControlFlow::Break(());
+        }
+        if AcceptBackoff::is_unrecoverable_io_error(&err) {
+            tracing::error!(error = %err, "UDP frontend recv_from failed permanently");
+            let _ = accept_tx
+                .send(Err(TunnelError::Io(err)))
+                .cancel_with(cancel)
+                .await;
+            return std::ops::ControlFlow::Break(());
+        }
+        let delay = backoff.next_delay();
+        tracing::debug!(error = %err, backoff = ?delay, "UDP frontend recv_from error; backing off");
+        if backoff.sleep_cancel(delay, cancel).await {
+            std::ops::ControlFlow::Continue(())
+        } else {
+            std::ops::ControlFlow::Break(())
+        }
     }
 }
 
@@ -123,11 +122,11 @@ impl UdpFrontend {
     /// Binds a UDP socket at `listen_addr` and starts the packet demultiplexer task.
     /// Supports dual-stack `:port`, standard `addr:port`, and `hostname:port`.
     pub async fn bind(listen_addr: &str) -> Result<Self, TunnelError> {
-        let listen_target = parse_listen_addr(listen_addr)?;
+        let listen_target = ListenAddr::parse(listen_addr)?;
         let socket = match listen_target {
             ListenAddr::DualStack(port) => {
-                let std_sock =
-                    crate::platform::create_dual_stack_udp_socket(port).map_err(TunnelError::Io)?;
+                let std_sock = crate::platform::PlatformNet::create_dual_stack_udp_socket(port)
+                    .map_err(TunnelError::Io)?;
                 std_sock.set_nonblocking(true).map_err(TunnelError::Io)?;
                 UdpSocket::from_std(std_sock).map_err(TunnelError::Io)?
             }
@@ -153,15 +152,20 @@ impl UdpFrontend {
         let task_cancel = cancel_token.clone();
 
         let recv_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
+            let mut buf = BytesMut::with_capacity(65536);
             let mut next_flow_id = 1u64;
             let mut recv_backoff = AcceptBackoff::default();
 
             loop {
+                buf.clear();
+                if buf.capacity() < 65536 {
+                    buf.reserve(65536);
+                }
+
                 let recv_res = tokio::select! {
                     biased;
                     _ = task_cancel.cancelled() => break,
-                    res = task_socket.recv_from(&mut buf) => res,
+                    res = task_socket.recv_buf_from(&mut buf) => res,
                 };
 
                 let (n, raw_peer_addr) = match recv_res {
@@ -170,7 +174,7 @@ impl UdpFrontend {
                         pair
                     }
                     Err(e) => {
-                        if handle_udp_recv_error(e, &mut recv_backoff, &accept_tx, &task_cancel)
+                        if Self::handle_recv_error(e, &mut recv_backoff, &accept_tx, &task_cancel)
                             .await
                             .is_break()
                         {
@@ -197,7 +201,7 @@ impl UdpFrontend {
                         target: None,
                         protocol: L4Protocol::Udp,
                     },
-                    payload: Bytes::copy_from_slice(&buf[..n]),
+                    payload: buf.split().freeze(),
                 };
 
                 // Look up existing session sender without holding the mutex across awaits.
@@ -210,18 +214,18 @@ impl UdpFrontend {
 
                 let pending_first = if let Some((tx, queued_bytes)) = existing_session {
                     let payload_len = dgram.payload.len();
-                    if !try_reserve_session_bytes(&queued_bytes, payload_len) {
+                    if !Self::try_reserve_session_bytes(&queued_bytes, payload_len) {
                         continue;
                     }
                     match tx.try_send(dgram) {
                         Ok(()) => continue,
                         Err(mpsc::error::TrySendError::Full(returned)) => {
-                            release_session_bytes(&queued_bytes, returned.payload.len());
+                            Self::release_session_bytes(&queued_bytes, returned.payload.len());
                             // Backpressure drop-tail when the session queue is saturated.
                             continue;
                         }
                         Err(mpsc::error::TrySendError::Closed(returned)) => {
-                            release_session_bytes(&queued_bytes, returned.payload.len());
+                            Self::release_session_bytes(&queued_bytes, returned.payload.len());
                             Some(returned)
                         }
                     }
@@ -243,7 +247,7 @@ impl UdpFrontend {
                     };
 
                     // One process-wide permit bounds sessions across all UDP listeners.
-                    let flow_permit = match udp_session_semaphore().clone().try_acquire_owned() {
+                    let flow_permit = match Self::session_semaphore().clone().try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => continue,
                     };
@@ -370,13 +374,16 @@ impl DatagramIo for UdpFlowChannel {
 
         match self.rx.poll_recv(cx) {
             Poll::Ready(Some(first)) => {
-                release_session_bytes(&self.queued_bytes, first.payload.len());
+                UdpFrontend::release_session_bytes(&self.queued_bytes, first.payload.len());
                 batch[0] = first;
                 let mut count = 1;
                 while count < batch.len() {
                     match self.rx.try_recv() {
                         Ok(next) => {
-                            release_session_bytes(&self.queued_bytes, next.payload.len());
+                            UdpFrontend::release_session_bytes(
+                                &self.queued_bytes,
+                                next.payload.len(),
+                            );
                             batch[count] = next;
                             count += 1;
                         }
@@ -420,23 +427,24 @@ mod tests {
     use super::*;
     use crate::core::stage::ActiveStage;
     use crate::relay::ChannelRelay;
+    use bytes::Bytes;
     use std::time::Duration;
 
     #[test]
     fn session_queue_byte_budget_is_strict_and_releasable() {
         let queued = AtomicUsize::new(0);
-        assert!(try_reserve_session_bytes(
+        assert!(UdpFrontend::try_reserve_session_bytes(
             &queued,
             UDP_SESSION_QUEUE_MAX_BYTES - 1
         ));
-        assert!(!try_reserve_session_bytes(&queued, 2));
-        release_session_bytes(&queued, UDP_SESSION_QUEUE_MAX_BYTES - 1);
+        assert!(!UdpFrontend::try_reserve_session_bytes(&queued, 2));
+        UdpFrontend::release_session_bytes(&queued, UDP_SESSION_QUEUE_MAX_BYTES - 1);
         assert_eq!(queued.load(Ordering::Acquire), 0);
-        assert!(try_reserve_session_bytes(
+        assert!(UdpFrontend::try_reserve_session_bytes(
             &queued,
             UDP_SESSION_QUEUE_MAX_BYTES
         ));
-        release_session_bytes(&queued, UDP_SESSION_QUEUE_MAX_BYTES);
+        UdpFrontend::release_session_bytes(&queued, UDP_SESSION_QUEUE_MAX_BYTES);
         assert_eq!(queued.load(Ordering::Acquire), 0);
     }
 
@@ -683,7 +691,7 @@ mod tests {
 
         // 1. Recoverable errors (ConnectionReset / EMFILE) back off exponentially and reset cleanly.
         let t0 = std::time::Instant::now();
-        let flow = handle_udp_recv_error(
+        let flow = UdpFrontend::handle_recv_error(
             io::Error::new(io::ErrorKind::ConnectionReset, "ICMP unreachable"),
             &mut backoff,
             &tx,
@@ -703,7 +711,7 @@ mod tests {
             killer.cancel();
         });
         let started_cancel = std::time::Instant::now();
-        let flow_cancel = handle_udp_recv_error(
+        let flow_cancel = UdpFrontend::handle_recv_error(
             io::Error::other("simulated EMFILE"),
             &mut long_backoff,
             &tx,
@@ -714,7 +722,7 @@ mod tests {
         assert!(started_cancel.elapsed() < Duration::from_millis(300));
 
         // 3. Unrecoverable error breaks immediately and reports Err through accept queue.
-        let flow_fatal = handle_udp_recv_error(
+        let flow_fatal = UdpFrontend::handle_recv_error(
             io::Error::new(io::ErrorKind::PermissionDenied, "fatal socket error"),
             &mut backoff,
             &tx,

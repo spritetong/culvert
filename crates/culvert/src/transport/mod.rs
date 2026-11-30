@@ -9,22 +9,26 @@
 pub use crate::backend::registry::TransportRegistry;
 pub use crate::backend::{
     AcceptOutput, StreamMetadata, TransportConnector, TransportDriver, TransportListener,
-    accept_one,
 };
 pub use crate::consts::ACCEPTED_STREAM_QUEUE_SIZE;
 pub use crate::io::addr::TargetAddr;
 
-/// Runs a blocking address operation (DNS resolution plus socket bind) off the
-/// async worker when the runtime has a blocking pool. `getaddrinfo` has no
-/// timeout, so pinning a Tokio worker with it can stall unrelated tasks. On a
-/// current-thread runtime there is no blocking pool to hand off to, so the
-/// operation has to run inline.
-pub(crate) fn run_blocking_addr_op<R>(f: impl FnOnce() -> R) -> R {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
+/// Blocking address operation runner keeping DNS/bind off async multi-thread workers.
+pub(crate) struct BlockingAddrResolver;
+
+impl BlockingAddrResolver {
+    /// Runs a blocking address operation (DNS resolution plus socket bind) off the
+    /// async worker when the runtime has a blocking pool. `getaddrinfo` has no
+    /// timeout, so pinning a Tokio worker with it can stall unrelated tasks. On a
+    /// current-thread runtime there is no blocking pool to hand off to, so the
+    /// operation has to run inline.
+    pub(crate) fn run<R>(f: impl FnOnce() -> R) -> R {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(f)
+            }
+            _ => f(),
         }
-        _ => f(),
     }
 }
 

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::core::stream::{BoxFuture, HeartbeatStatus, StreamCaps, TunnelStream, activity_now_ms};
+use crate::core::stream::{BoxFuture, HeartbeatStatus, StreamActivity, StreamCaps, TunnelStream};
 
 /// Activity clock for a WebSocket stream, shared between the read and write halves.
 ///
@@ -40,7 +40,7 @@ impl WsLivenessTracker {
     /// Creates a tracker whose activity clock starts at the current instant.
     pub fn new() -> Self {
         Self {
-            last_activity_ms: AtomicU64::new(activity_now_ms()),
+            last_activity_ms: AtomicU64::new(StreamActivity::now_ms()),
         }
     }
 
@@ -59,7 +59,7 @@ impl WsLivenessTracker {
     #[inline]
     fn touch(&self) {
         self.last_activity_ms
-            .fetch_max(activity_now_ms(), Ordering::Relaxed);
+            .fetch_max(StreamActivity::now_ms(), Ordering::Relaxed);
     }
 
     /// Last observed inbound or outbound activity in the `activity_now_ms` clock.

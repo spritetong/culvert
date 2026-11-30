@@ -6,17 +6,16 @@
 //! All comments and docstrings must be in English.
 
 use crate::io::stream::{StreamCaps, TunnelStream};
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::ReadBuf;
+use tokio_util::io::poll_read_buf;
 
 /// Buffered unidirectional transfer state between a reader and a writer stream.
 pub struct TransferDirection {
-    buffer: Vec<u8>,
-    read_pos: usize,
-    write_pos: usize,
+    buffer: BytesMut,
+    capacity: usize,
     in_flight_chunk: Option<Bytes>,
     chunk_pos: usize,
     read_done: bool,
@@ -28,9 +27,8 @@ impl TransferDirection {
     /// Allocates a new transfer buffer of `capacity` bytes.
     pub fn new(capacity: usize) -> Self {
         Self {
-            buffer: vec![0u8; capacity],
-            read_pos: 0,
-            write_pos: 0,
+            buffer: BytesMut::with_capacity(capacity),
+            capacity,
             in_flight_chunk: None,
             chunk_pos: 0,
             read_done: false,
@@ -50,7 +48,7 @@ impl TransferDirection {
     #[inline]
     pub fn is_finished(&self) -> bool {
         self.read_done
-            && self.write_pos == self.read_pos
+            && self.buffer.is_empty()
             && self.in_flight_chunk.is_none()
             && self.write_shutdown
     }
@@ -58,7 +56,7 @@ impl TransferDirection {
     /// Returns `true` if there is any buffered payload waiting to be written.
     #[inline]
     pub fn has_buffered_data(&self) -> bool {
-        self.in_flight_chunk.is_some() || self.write_pos < self.read_pos
+        self.in_flight_chunk.is_some() || !self.buffer.is_empty()
     }
 
     /// Returns the total number of bytes written in this direction.
@@ -108,16 +106,18 @@ impl TransferDirection {
             }
 
             if !self.read_done && !drain_only && self.in_flight_chunk.is_none() {
-                let mut read_buf = ReadBuf::new(&mut self.buffer);
-                match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => {
-                        let n = read_buf.filled().len();
-                        if n == 0 {
-                            self.read_done = true;
-                        } else {
-                            self.in_flight_chunk = Some(Bytes::copy_from_slice(&self.buffer[..n]));
-                            self.chunk_pos = 0;
-                        }
+                self.buffer.clear();
+                if self.buffer.capacity() < self.capacity {
+                    self.buffer.reserve(self.capacity);
+                }
+                match poll_read_buf(Pin::new(&mut *reader), cx, &mut self.buffer) {
+                    Poll::Ready(Ok(0)) => {
+                        self.read_done = true;
+                        progress = true;
+                    }
+                    Poll::Ready(Ok(_)) => {
+                        self.in_flight_chunk = Some(self.buffer.split().freeze());
+                        self.chunk_pos = 0;
                         progress = true;
                     }
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -125,10 +125,8 @@ impl TransferDirection {
                 }
             }
         } else {
-            while self.write_pos < self.read_pos {
-                match Pin::new(&mut *writer)
-                    .poll_write(cx, &self.buffer[self.write_pos..self.read_pos])
-                {
+            while !self.buffer.is_empty() {
+                match Pin::new(&mut *writer).poll_write(cx, &self.buffer) {
                     Poll::Ready(Ok(0)) => {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::WriteZero,
@@ -136,7 +134,7 @@ impl TransferDirection {
                         )));
                     }
                     Poll::Ready(Ok(n)) => {
-                        self.write_pos += n;
+                        self.buffer.advance(n);
                         self.total_bytes += n as u64;
                         progress = true;
                     }
@@ -145,21 +143,16 @@ impl TransferDirection {
                 }
             }
 
-            if self.write_pos == self.read_pos {
-                self.read_pos = 0;
-                self.write_pos = 0;
-            }
-
-            if !self.read_done && !drain_only && self.read_pos == 0 {
-                let mut read_buf = ReadBuf::new(&mut self.buffer);
-                match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => {
-                        let n = read_buf.filled().len();
-                        if n == 0 {
-                            self.read_done = true;
-                        } else {
-                            self.read_pos = n;
-                        }
+            if !self.read_done && !drain_only && self.buffer.is_empty() {
+                if self.buffer.capacity() < self.capacity {
+                    self.buffer.reserve(self.capacity);
+                }
+                match poll_read_buf(Pin::new(&mut *reader), cx, &mut self.buffer) {
+                    Poll::Ready(Ok(0)) => {
+                        self.read_done = true;
+                        progress = true;
+                    }
+                    Poll::Ready(Ok(_)) => {
                         progress = true;
                     }
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -175,7 +168,7 @@ impl TransferDirection {
         let all_written = if writer_caps.owned_write {
             self.in_flight_chunk.is_none()
         } else {
-            self.write_pos == self.read_pos
+            self.buffer.is_empty()
         };
 
         if self.read_done && all_written && !self.write_shutdown {

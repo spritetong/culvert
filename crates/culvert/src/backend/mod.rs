@@ -104,18 +104,15 @@ pub trait TransportListener: Send + Sync {
     /// paths and must never abort or leak a live handle in normal shutdown.
     /// The owner must call this before dropping the listener.
     fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()>;
-}
 
-/// Single-shot accept helper. It is a free function, not a trait default:
-/// installing a fresh slot inside a `select!` branch would drop the in-flight
-/// accept on every losing iteration.
-pub async fn accept_one<L>(listener: &mut L) -> AcceptOutput
-where
-    L: TransportListener + ?Sized,
-{
-    let mut slot: ReusableFutureRef<'static, AcceptOutput> = ReusableFutureRef::default();
-    listener.accept(&mut slot);
-    slot.await
+    /// Single-shot accept helper driving a temporary `ReusableFutureRef` slot.
+    fn accept_one(&mut self) -> BoxFuture<'_, AcceptOutput> {
+        Box::pin(async move {
+            let mut slot: ReusableFutureRef<'static, AcceptOutput> = ReusableFutureRef::default();
+            self.accept(&mut slot);
+            slot.await
+        })
+    }
 }
 
 /// Plugin driver interface for transport factory registration.

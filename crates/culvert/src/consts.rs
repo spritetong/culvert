@@ -205,40 +205,71 @@ pub const POOL_MAX_CAPACITY: usize = 64;
 /// Dummy host domain used for pre-warmed connections awaiting dynamic target specification.
 pub const POOL_DUMMY_HOST: &str = "pool.idle";
 
-/// Clamps a configured reverse pool size to the worker bound shared by both ends.
-///
-/// `None` (or zero) means the client does not pre-warm at all. The clamped value
-/// is what the client actually spawns and what it sends in `RegisterReverse`, so
-/// the server never has to guess a second, divergent capacity.
-pub fn clamp_reverse_pool_size(configured: Option<usize>) -> Option<usize> {
-    configured
-        .filter(|&size| size > 0)
-        .map(|size| size.min(POOL_MAX_CAPACITY))
-}
+/// Derived timing and capacity policies for reverse tunnel pools and signaling.
+pub struct ReverseTiming;
 
-/// Soft upper bound on one reverse listener's idle queue, derived from the
-/// negotiated worker count. Twice the worker count tolerates one overlapping
-/// reconnect generation without an absolute, hard reservation.
-pub fn reverse_pool_soft_cap(size: Option<usize>) -> usize {
-    size.unwrap_or(POOL_MAX_CAPACITY).saturating_mul(2)
-}
+impl ReverseTiming {
+    /// Clamps a configured reverse pool size to the worker bound shared by both ends.
+    ///
+    /// `None` (or zero) means the client does not pre-warm at all. The clamped value
+    /// is what the client actually spawns and what it sends in `RegisterReverse`, so
+    /// the server never has to guess a second, divergent capacity.
+    pub fn clamp_pool_size(configured: Option<usize>) -> Option<usize> {
+        configured
+            .filter(|&size| size > 0)
+            .map(|size| size.min(POOL_MAX_CAPACITY))
+    }
 
-/// Deadline for one activation byte or one `NewConnection` frame on the reverse
-/// path. Derived from the effective idle window instead of a LAN-scale constant:
-/// a high-RTT / low-bandwidth link inherits the operator's timing, while the
-/// weak-network probe allowance and the pairing deadline keep it bounded.
-pub fn reverse_frame_timeout(idle_timeout: Duration) -> Duration {
-    (idle_timeout / 3)
-        .clamp(POOL_HEARTBEAT_TIMEOUT, DEFAULT_SESSION_PAIR_TIMEOUT)
-        .min(idle_timeout)
-}
+    /// Soft upper bound on one reverse listener's idle queue, derived from the
+    /// negotiated worker count. Twice the worker count tolerates one overlapping
+    /// reconnect generation without an absolute, hard reservation.
+    pub fn pool_soft_cap(size: Option<usize>) -> usize {
+        size.unwrap_or(POOL_MAX_CAPACITY).saturating_mul(2)
+    }
 
-/// Retention grace window for a reverse listener socket after signaling drops.
-///
-/// Bounded by `DEFAULT_REVERSE_GRACE_PERIOD` (10 s) and never exceeds `idle_timeout`
-/// so short-lived sessions and test fixtures tear down within their configured idle budget.
-pub fn reverse_grace_period(idle_timeout: Duration) -> Duration {
-    DEFAULT_REVERSE_GRACE_PERIOD.min(idle_timeout)
+    /// Deadline for one activation byte or one `NewConnection` frame on the reverse
+    /// path. Derived from the effective idle window instead of a LAN-scale constant:
+    /// a high-RTT / low-bandwidth link inherits the operator's timing, while the
+    /// weak-network probe allowance and the pairing deadline keep it bounded.
+    pub fn frame_timeout(idle_timeout: Duration) -> Duration {
+        (idle_timeout / 3)
+            .clamp(POOL_HEARTBEAT_TIMEOUT, DEFAULT_SESSION_PAIR_TIMEOUT)
+            .min(idle_timeout)
+    }
+
+    /// Retention grace window for a reverse listener socket after signaling drops.
+    ///
+    /// Bounded by `DEFAULT_REVERSE_GRACE_PERIOD` (10 s) and never exceeds `idle_timeout`
+    /// so short-lived sessions and test fixtures tear down within their configured idle budget.
+    pub fn grace_period(idle_timeout: Duration) -> Duration {
+        DEFAULT_REVERSE_GRACE_PERIOD.min(idle_timeout)
+    }
+
+    /// Effective timeout for sending or awaiting an activation ACK (`0xAC`) frame.
+    ///
+    /// Scales adaptively with `Self::frame_timeout(idle_timeout)` while enforcing a floor of
+    /// `DEFAULT_MIN_ACK_TIMEOUT` (5 seconds) to ensure resilience against high WAN latency.
+    pub fn ack_timeout(idle_timeout: Duration) -> Duration {
+        Self::frame_timeout(idle_timeout).max(DEFAULT_MIN_ACK_TIMEOUT)
+    }
+
+    /// Total wait timeout for a client worker awaiting server activation on an idle pooled stream.
+    ///
+    /// Because the server is the sole authority for idle stream lifecycle up to `idle_timeout`,
+    /// the client worker holds the stream open for the configured `idle_timeout` plus an extra
+    /// `Self::ack_timeout(idle_timeout)` grace window. This eliminates boundary race conditions
+    /// where the client closes a stream right as the server pops and activates it across WAN.
+    pub fn activation_wait_timeout(idle_timeout: Duration) -> Duration {
+        idle_timeout + Self::ack_timeout(idle_timeout)
+    }
+
+    /// Pre-emptive expiration safety margin subtracted from `max_age` in `ReverseInboundPool::pop_live`.
+    ///
+    /// Retires streams within 10% of `max_age` (bounded by `DEFAULT_MAX_POOL_EXPIRATION_MARGIN`),
+    /// ensuring popped streams have sufficient lifespan to complete the activation round-trip.
+    pub fn pool_expiration_margin(max_age: Duration) -> Duration {
+        (max_age / 10).min(DEFAULT_MAX_POOL_EXPIRATION_MARGIN)
+    }
 }
 
 /// Minimum timeout floor for acknowledging or verifying stream activation (0xAC ACK).
@@ -254,32 +285,6 @@ pub const DEFAULT_MIN_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pre-emptively retires idle streams before `max_age` (up to 10% of `max_age` capped at 3s)
 /// so the server never pops and dispatches a stream that the client is about to expire at the idle boundary.
 pub const DEFAULT_MAX_POOL_EXPIRATION_MARGIN: Duration = Duration::from_secs(3);
-
-/// Effective timeout for sending or awaiting an activation ACK (`0xAC`) frame.
-///
-/// Scales adaptively with `reverse_frame_timeout(idle_timeout)` while enforcing a floor of
-/// `DEFAULT_MIN_ACK_TIMEOUT` (5 seconds) to ensure resilience against high WAN latency.
-pub fn reverse_ack_timeout(idle_timeout: Duration) -> Duration {
-    reverse_frame_timeout(idle_timeout).max(DEFAULT_MIN_ACK_TIMEOUT)
-}
-
-/// Total wait timeout for a client worker awaiting server activation on an idle pooled stream.
-///
-/// Because the server is the sole authority for idle stream lifecycle up to `idle_timeout`,
-/// the client worker holds the stream open for the configured `idle_timeout` plus an extra
-/// `reverse_ack_timeout(idle_timeout)` grace window. This eliminates boundary race conditions
-/// where the client closes a stream right as the server pops and activates it across WAN.
-pub fn reverse_activation_wait_timeout(idle_timeout: Duration) -> Duration {
-    idle_timeout + reverse_ack_timeout(idle_timeout)
-}
-
-/// Pre-emptive expiration safety margin subtracted from `max_age` in `ReverseInboundPool::pop_live`.
-///
-/// Retires streams within 10% of `max_age` (bounded by `DEFAULT_MAX_POOL_EXPIRATION_MARGIN`),
-/// ensuring popped streams have sufficient lifespan to complete the activation round-trip.
-pub fn reverse_pool_expiration_margin(max_age: Duration) -> Duration {
-    (max_age / 10).min(DEFAULT_MAX_POOL_EXPIRATION_MARGIN)
-}
 
 // =============================================================================
 // 5. QUIC & HTTP/3 Transport Parameters & Flow Control Windows
@@ -520,43 +525,46 @@ mod tests {
 
     #[test]
     fn test_reverse_pool_size_is_clamped_once_and_shared() {
-        assert_eq!(clamp_reverse_pool_size(None), None);
-        assert_eq!(clamp_reverse_pool_size(Some(0)), None);
-        assert_eq!(clamp_reverse_pool_size(Some(2)), Some(2));
-        assert_eq!(clamp_reverse_pool_size(Some(1000)), Some(POOL_MAX_CAPACITY));
-        assert_eq!(reverse_pool_soft_cap(Some(2)), 4);
-        assert_eq!(reverse_pool_soft_cap(None), POOL_MAX_CAPACITY * 2);
+        assert_eq!(ReverseTiming::clamp_pool_size(None), None);
+        assert_eq!(ReverseTiming::clamp_pool_size(Some(0)), None);
+        assert_eq!(ReverseTiming::clamp_pool_size(Some(2)), Some(2));
+        assert_eq!(
+            ReverseTiming::clamp_pool_size(Some(1000)),
+            Some(POOL_MAX_CAPACITY)
+        );
+        assert_eq!(ReverseTiming::pool_soft_cap(Some(2)), 4);
+        assert_eq!(ReverseTiming::pool_soft_cap(None), POOL_MAX_CAPACITY * 2);
     }
 
     #[test]
     fn test_reverse_frame_timeout_scales_with_idle_window() {
         // A default idle window yields 10 s, not a LAN-scale 2 s deadline.
         assert_eq!(
-            reverse_frame_timeout(DEFAULT_IDLE_TIMEOUT),
+            ReverseTiming::frame_timeout(DEFAULT_IDLE_TIMEOUT),
             Duration::from_secs(10)
         );
         // A long, lossy WAN window stays bounded by the pairing deadline.
         assert_eq!(
-            reverse_frame_timeout(Duration::from_secs(300)),
+            ReverseTiming::frame_timeout(Duration::from_secs(300)),
             DEFAULT_SESSION_PAIR_TIMEOUT
         );
         // A shorter configured window is never exceeded.
         assert_eq!(
-            reverse_frame_timeout(Duration::from_secs(3)),
+            ReverseTiming::frame_timeout(Duration::from_secs(3)),
             Duration::from_secs(3)
         );
     }
 
     #[test]
     fn test_reverse_ack_timeout_enforces_floor() {
-        // Short idle window (e.g. 3s): reverse_frame_timeout is 3s, floor is 5s
+        // Short idle window (e.g. 3s): frame_timeout is 3s, floor is 5s
         assert_eq!(
-            reverse_ack_timeout(Duration::from_secs(3)),
+            ReverseTiming::ack_timeout(Duration::from_secs(3)),
             DEFAULT_MIN_ACK_TIMEOUT
         );
-        // Default idle window (30s): reverse_frame_timeout is 10s, exceeds floor 5s
+        // Default idle window (30s): frame_timeout is 10s, exceeds floor 5s
         assert_eq!(
-            reverse_ack_timeout(DEFAULT_IDLE_TIMEOUT),
+            ReverseTiming::ack_timeout(DEFAULT_IDLE_TIMEOUT),
             Duration::from_secs(10)
         );
     }
@@ -564,7 +572,7 @@ mod tests {
     #[test]
     fn test_reverse_activation_wait_timeout_adds_grace() {
         assert_eq!(
-            reverse_activation_wait_timeout(DEFAULT_IDLE_TIMEOUT),
+            ReverseTiming::activation_wait_timeout(DEFAULT_IDLE_TIMEOUT),
             DEFAULT_IDLE_TIMEOUT + Duration::from_secs(10)
         );
     }
@@ -573,17 +581,17 @@ mod tests {
     fn test_reverse_pool_expiration_margin_scales_and_caps() {
         // 30s max_age: 10% is 3s, exactly hits the 3s cap
         assert_eq!(
-            reverse_pool_expiration_margin(Duration::from_secs(30)),
+            ReverseTiming::pool_expiration_margin(Duration::from_secs(30)),
             Duration::from_secs(3)
         );
         // 60s max_age: 10% is 6s, capped at 3s
         assert_eq!(
-            reverse_pool_expiration_margin(Duration::from_secs(60)),
+            ReverseTiming::pool_expiration_margin(Duration::from_secs(60)),
             DEFAULT_MAX_POOL_EXPIRATION_MARGIN
         );
         // 10s max_age: 10% is 1s, below cap
         assert_eq!(
-            reverse_pool_expiration_margin(Duration::from_secs(10)),
+            ReverseTiming::pool_expiration_margin(Duration::from_secs(10)),
             Duration::from_secs(1)
         );
     }

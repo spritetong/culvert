@@ -10,7 +10,7 @@ pub mod cancel;
 pub mod net;
 pub mod task;
 
-pub use auth::constant_time_token_eq;
+pub use auth::AuthToken;
 pub use cancel::{CancelFutureExt, CancellationTokenExt, TimeoutOrCancel};
 pub use net::SocketTuner;
-pub use task::TaskTracker;
+pub use task::{ShutdownDeadline, TaskTracker};

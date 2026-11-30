@@ -23,7 +23,7 @@ use culvert::core::stream::BoxFuture;
 use culvert::io::addr::{L4Protocol, PeerAddr, TargetAddr};
 use culvert::io::channel::{Datagram, DatagramIo, FlowKey, IoChannel};
 use culvert::io::stream::{HeartbeatStatus, TunnelStream};
-use culvert::pool::activation::decode_activation_until_cancel;
+use culvert::pool::activation::ActivationHeader;
 use culvert::supervisor::TunnelSupervisor;
 use culvert::transport::TransportConnector;
 use culvert::transport::ws::WsTransportDriver;
@@ -219,7 +219,8 @@ impl RoutingMockConnector {
         tokio::spawn(async move {
             let (target, proto) = if pooled {
                 let cancel = CancellationToken::new();
-                let Ok(Some(hdr)) = decode_activation_until_cancel(&mut server, &cancel).await
+                let Ok(Some(hdr)) =
+                    ActivationHeader::decode_until_cancel(&mut server, &cancel).await
                 else {
                     return;
                 };
@@ -936,7 +937,8 @@ async fn mapping_shutdown_preserves_shared_idle() {
     let (inbound_client, mut inbound_worker) = duplex(4096);
     tokio::spawn(async move {
         let cancel = CancellationToken::new();
-        let Ok(Some(_)) = decode_activation_until_cancel(&mut inbound_worker, &cancel).await else {
+        let Ok(Some(_)) = ActivationHeader::decode_until_cancel(&mut inbound_worker, &cancel).await
+        else {
             return;
         };
         let _ = inbound_worker.write_all(&[ACTIVATE_STREAM_ACK]).await;

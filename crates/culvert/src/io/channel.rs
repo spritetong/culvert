@@ -168,11 +168,13 @@ impl From<Box<dyn DatagramIo>> for IoChannel {
     }
 }
 
-fn unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "datagram channel has no byte-stream view",
-    )
+impl IoChannel {
+    fn unsupported() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "datagram channel has no byte-stream view",
+        )
+    }
 }
 
 impl AsyncRead for IoChannel {
@@ -183,7 +185,7 @@ impl AsyncRead for IoChannel {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             IoChannel::Stream(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
-            IoChannel::Datagram(_) => Poll::Ready(Err(unsupported())),
+            IoChannel::Datagram(_) => Poll::Ready(Err(Self::unsupported())),
         }
     }
 }
@@ -196,21 +198,21 @@ impl AsyncWrite for IoChannel {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             IoChannel::Stream(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
-            IoChannel::Datagram(_) => Poll::Ready(Err(unsupported())),
+            IoChannel::Datagram(_) => Poll::Ready(Err(Self::unsupported())),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             IoChannel::Stream(stream) => Pin::new(&mut **stream).poll_flush(cx),
-            IoChannel::Datagram(_) => Poll::Ready(Err(unsupported())),
+            IoChannel::Datagram(_) => Poll::Ready(Err(Self::unsupported())),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             IoChannel::Stream(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
-            IoChannel::Datagram(_) => Poll::Ready(Err(unsupported())),
+            IoChannel::Datagram(_) => Poll::Ready(Err(Self::unsupported())),
         }
     }
 }
@@ -226,7 +228,7 @@ impl TunnelStream for IoChannel {
     fn poll_write_owned(&mut self, cx: &mut Context<'_>, chunk: Bytes) -> Poll<io::Result<usize>> {
         match self {
             IoChannel::Stream(stream) => stream.poll_write_owned(cx, chunk),
-            IoChannel::Datagram(_) => Poll::Ready(Err(unsupported())),
+            IoChannel::Datagram(_) => Poll::Ready(Err(Self::unsupported())),
         }
     }
 

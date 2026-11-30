@@ -30,14 +30,6 @@ use tokio_util::sync::CancellationToken;
 
 const COORDINATOR_EVENT_QUEUE_CAPACITY: usize = 1024;
 
-/// Task-level `Closing` budget. It stays below the Coordinator's `drain_timeout`
-/// so a slow drain is reported by the task before the Coordinator force-cancels it.
-fn closing_budget(drain_timeout: Duration) -> Duration {
-    drain_timeout
-        .saturating_sub(CLOSING_DEADLINE_MARGIN)
-        .max(drain_timeout / 2)
-}
-
 /// Final report returned when an `IoTask` exits its `JoinSet` handle.
 struct TaskReport {
     id: TaskId,
@@ -474,6 +466,14 @@ pub struct Coordinator<W: TaskWorkflow> {
 }
 
 impl<W: TaskWorkflow> Coordinator<W> {
+    /// Task-level `Closing` budget. It stays below the Coordinator's `drain_timeout`
+    /// so a slow drain is reported by the task before the Coordinator force-cancels it.
+    fn closing_budget(drain_timeout: Duration) -> Duration {
+        drain_timeout
+            .saturating_sub(CLOSING_DEADLINE_MARGIN)
+            .max(drain_timeout / 2)
+    }
+
     /// Starts a plain Coordinator Actor with `drain_timeout` and `cancel_token`.
     pub fn start(
         workflow: W,
@@ -793,7 +793,7 @@ impl<W: TaskWorkflow> Coordinator<W> {
                     self.micro_tx.clone(),
                     reg.directive_rx,
                     self.cancel_token.child_token(),
-                    closing_budget(self.config.drain_timeout),
+                    Self::closing_budget(self.config.drain_timeout),
                 );
                 let abort_handle = self.join_set.spawn(async move {
                     let join_id = tokio::task::id();
@@ -829,7 +829,7 @@ impl<W: TaskWorkflow> Coordinator<W> {
             self.micro_tx.clone(),
             reg.directive_rx,
             self.cancel_token.child_token(),
-            closing_budget(self.config.drain_timeout),
+            Self::closing_budget(self.config.drain_timeout),
         );
         let abort_handle = self.join_set.spawn(async move {
             let join_id = tokio::task::id();

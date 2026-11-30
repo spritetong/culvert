@@ -20,16 +20,6 @@ use crate::core::error::TunnelError;
 /// Default quiet window for coalescing rapid multi-file writes during certificate renewal.
 pub const DEFAULT_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(1000);
 
-/// Returns true only for filesystem events that may mutate watched certificate files.
-/// Ignores `EventKind::Access(_)` (e.g. Linux `inotify` `Access(Open(Any))`) so reading
-/// a certificate during reload cannot re-trigger the watcher in an infinite loop.
-fn is_change_event_kind(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) | EventKind::Any
-    )
-}
-
 /// Filesystem watcher that monitors certificate and key files, aggregating events
 /// through a debounce quiet window to avoid partial-write race conditions.
 pub struct CertFileWatcher {
@@ -38,6 +28,16 @@ pub struct CertFileWatcher {
 }
 
 impl CertFileWatcher {
+    /// Returns true only for filesystem events that may mutate watched certificate files.
+    /// Ignores `EventKind::Access(_)` (e.g. Linux `inotify` `Access(Open(Any))`) so reading
+    /// a certificate during reload cannot re-trigger the watcher in an infinite loop.
+    fn is_change_event_kind(kind: &EventKind) -> bool {
+        matches!(
+            kind,
+            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) | EventKind::Any
+        )
+    }
+
     /// Creates and spawns a debounced file watcher for the provided target paths.
     /// When changes are detected and settle after `debounce_interval`, `on_reload` is invoked.
     pub fn spawn<F, Fut>(
@@ -92,7 +92,7 @@ impl CertFileWatcher {
                         match_direct || match_can || match_name
                     });
 
-                    if is_relevant && is_change_event_kind(&event.kind) {
+                    if is_relevant && Self::is_change_event_kind(&event.kind) {
                         debug!("Observed certificate filesystem event: {:?}", event.kind);
                         let _ = tx.send(());
                     }
@@ -168,7 +168,7 @@ impl CertFileWatcher {
 
 #[cfg(test)]
 mod tests {
-    use super::is_change_event_kind;
+    use super::CertFileWatcher;
     use notify::EventKind;
     use notify::event::{
         AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode,
@@ -176,23 +176,29 @@ mod tests {
 
     #[test]
     fn test_is_change_event_kind_ignores_non_mutating_access_events() {
-        assert!(!is_change_event_kind(&EventKind::Access(AccessKind::Open(
-            AccessMode::Any
-        ))));
-        assert!(!is_change_event_kind(&EventKind::Access(AccessKind::Read)));
-        assert!(!is_change_event_kind(&EventKind::Access(
+        assert!(!CertFileWatcher::is_change_event_kind(&EventKind::Access(
+            AccessKind::Open(AccessMode::Any)
+        )));
+        assert!(!CertFileWatcher::is_change_event_kind(&EventKind::Access(
+            AccessKind::Read
+        )));
+        assert!(!CertFileWatcher::is_change_event_kind(&EventKind::Access(
             AccessKind::Close(AccessMode::Read)
         )));
-        assert!(!is_change_event_kind(&EventKind::Other));
+        assert!(!CertFileWatcher::is_change_event_kind(&EventKind::Other));
 
-        assert!(is_change_event_kind(&EventKind::Create(CreateKind::File)));
-        assert!(is_change_event_kind(&EventKind::Modify(ModifyKind::Data(
-            DataChange::Content
-        ))));
-        assert!(is_change_event_kind(&EventKind::Modify(ModifyKind::Name(
-            RenameMode::Both
-        ))));
-        assert!(is_change_event_kind(&EventKind::Remove(RemoveKind::File)));
-        assert!(is_change_event_kind(&EventKind::Any));
+        assert!(CertFileWatcher::is_change_event_kind(&EventKind::Create(
+            CreateKind::File
+        )));
+        assert!(CertFileWatcher::is_change_event_kind(&EventKind::Modify(
+            ModifyKind::Data(DataChange::Content)
+        )));
+        assert!(CertFileWatcher::is_change_event_kind(&EventKind::Modify(
+            ModifyKind::Name(RenameMode::Both)
+        )));
+        assert!(CertFileWatcher::is_change_event_kind(&EventKind::Remove(
+            RemoveKind::File
+        )));
+        assert!(CertFileWatcher::is_change_event_kind(&EventKind::Any));
     }
 }

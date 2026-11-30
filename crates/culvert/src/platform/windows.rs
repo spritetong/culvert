@@ -20,39 +20,38 @@ use windows_sys::Win32::Networking::WinSock::{
 use crate::core::error::TunnelError;
 use crate::core::stream::TunnelStream;
 
-/// Maps the last Winsock error into an `io::Error`.
-fn wsa_last_error() -> io::Error {
-    io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
-}
-
-/// Waits for shutdown signal (Ctrl+C on Windows).
-pub async fn wait_for_shutdown_signal() {
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => {
-            tracing::info!("Received termination signal (Ctrl+C), initiating shutdown");
-        }
-        Err(e) => {
-            // Never mistake a handler failure for a received signal.
-            tracing::error!("Failed to install Ctrl+C handler: {:?}", e);
-            std::future::pending::<()>().await;
+impl super::PlatformSignal {
+    /// Waits for shutdown signal (Ctrl+C on Windows).
+    pub async fn wait_for_shutdown() {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => {
+                tracing::info!("Received termination signal (Ctrl+C), initiating shutdown");
+            }
+            Err(e) => {
+                // Never mistake a handler failure for a received signal.
+                tracing::error!("Failed to install Ctrl+C handler: {:?}", e);
+                std::future::pending::<()>().await;
+            }
         }
     }
 }
 
-/// Validates interface binding configuration. SO_BINDTODEVICE is Linux only.
-pub fn validate_bind_interface(iface: &str) -> Result<(), TunnelError> {
-    Err(TunnelError::Config(format!(
-        "bind_interface '{}' is only supported on Linux (SO_BINDTODEVICE)",
-        iface
-    )))
-}
+impl super::PlatformNet {
+    /// Validates interface binding configuration. SO_BINDTODEVICE is Linux only.
+    pub fn validate_bind_interface(iface: &str) -> Result<(), TunnelError> {
+        Err(TunnelError::Config(format!(
+            "bind_interface '{}' is only supported on Linux (SO_BINDTODEVICE)",
+            iface
+        )))
+    }
 
-/// Binds a socket to a network interface. Unsupported on Windows.
-pub fn bind_device(_sock_ref: &socket2::SockRef, iface: &str) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!("bind_device '{}' is only supported on Linux", iface),
-    ))
+    /// Binds a socket to a network interface. Unsupported on Windows.
+    pub fn bind_device(_sock_ref: &socket2::SockRef, iface: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("bind_device '{}' is only supported on Linux", iface),
+        ))
+    }
 }
 
 /// Windows Unix Domain Socket (AF_UNIX) listener.
@@ -70,6 +69,11 @@ pub struct PlatformUdsListener {
 }
 
 impl PlatformUdsListener {
+    /// Maps the last Winsock error into an `io::Error`.
+    fn wsa_last_error() -> io::Error {
+        io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+    }
+
     /// Binds an AF_UNIX socket at the specified path on Windows.
     pub fn bind(path: &Path) -> io::Result<Self> {
         if let Some(parent) = path.parent()
@@ -91,16 +95,16 @@ impl PlatformUdsListener {
         // WSAEOPNOTSUPP. Plain accept() after an FD_ACCEPT event is supported.
         let cancel_event = unsafe { WSACreateEvent() };
         if cancel_event == WSA_INVALID_EVENT {
-            return Err(wsa_last_error());
+            return Err(Self::wsa_last_error());
         }
         let socket_event = unsafe { WSACreateEvent() };
         if socket_event == WSA_INVALID_EVENT {
-            let err = wsa_last_error();
+            let err = Self::wsa_last_error();
             unsafe { WSACloseEvent(cancel_event) };
             return Err(err);
         }
         if unsafe { WSAEventSelect(sock, socket_event, FD_ACCEPT as i32) } != 0 {
-            let err = wsa_last_error();
+            let err = Self::wsa_last_error();
             unsafe {
                 WSACloseEvent(socket_event);
                 WSACloseEvent(cancel_event);
@@ -222,19 +226,21 @@ impl Drop for PlatformUdsListener {
     }
 }
 
-/// Connects to a Windows Unix Domain Socket (AF_UNIX) and returns an asynchronous stream.
-pub async fn connect_uds(path: &Path) -> io::Result<Box<dyn TunnelStream>> {
-    let std_stream = uds_windows::UnixStream::connect(path)?;
-    let raw = std_stream.into_raw_socket();
-    let std_tcp = unsafe { std::net::TcpStream::from_raw_socket(raw) };
-    std_tcp.set_nonblocking(true)?;
-    let stream = TcpStream::from_std(std_tcp)?;
-    Ok(Box::new(stream))
-}
+impl PlatformUdsListener {
+    /// Connects to a Windows Unix Domain Socket (AF_UNIX) and returns an asynchronous stream.
+    pub async fn connect(path: &Path) -> io::Result<Box<dyn TunnelStream>> {
+        let std_stream = uds_windows::UnixStream::connect(path)?;
+        let raw = std_stream.into_raw_socket();
+        let std_tcp = unsafe { std::net::TcpStream::from_raw_socket(raw) };
+        std_tcp.set_nonblocking(true)?;
+        let stream = TcpStream::from_std(std_tcp)?;
+        Ok(Box::new(stream))
+    }
 
-/// Sets filesystem permissions mode on a socket (no-op on Windows).
-pub fn set_socket_permissions(_path: &Path, _mode: u32) -> io::Result<()> {
-    Ok(())
+    /// Sets filesystem permissions mode on a socket (no-op on Windows).
+    pub fn set_permissions(_path: &Path, _mode: u32) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

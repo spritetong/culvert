@@ -5,8 +5,8 @@
 //! Asynchronous task tracker and graceful lifecycle coordinator.
 //! All comments and docstrings must be in English.
 
+use parking_lot::Mutex;
 use std::future::Future;
-use std::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -14,30 +14,34 @@ use tracing::{debug, error};
 
 use crate::consts::DEFAULT_GRACE_PERIOD;
 
-/// Process-wide absolute deadline for the current graceful shutdown.
+static SHUTDOWN_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Process-wide absolute deadline coordinator for graceful shutdown.
 ///
 /// Nested trackers each call `shutdown_and_wait()`; deriving a fresh
 /// `Instant::now() + 5s` in each one compounded into a 20s+ shutdown. The first
 /// tracker to shut down fixes the instant and every other tracker reuses it.
 /// An already-expired deadline opens a new window, so unit tests that create
 /// several independent runtimes in one process remain independent.
-static SHUTDOWN_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
+pub struct ShutdownDeadline;
 
-/// Resets the shared deadline at daemon startup.
-pub fn reset_shutdown_deadline() {
-    *SHUTDOWN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
+impl ShutdownDeadline {
+    /// Resets the shared deadline at daemon startup.
+    pub fn reset() {
+        *SHUTDOWN_DEADLINE.lock() = None;
+    }
 
-/// Returns the single absolute deadline shared by all trackers in this process.
-fn shared_shutdown_deadline() -> Instant {
-    let mut guard = SHUTDOWN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    match *guard {
-        Some(deadline) if deadline > now => deadline,
-        _ => {
-            let deadline = now + DEFAULT_GRACE_PERIOD;
-            *guard = Some(deadline);
-            deadline
+    /// Returns the single absolute deadline shared by all trackers in this process.
+    pub fn get() -> Instant {
+        let mut guard = SHUTDOWN_DEADLINE.lock();
+        let now = Instant::now();
+        match *guard {
+            Some(deadline) if deadline > now => deadline,
+            _ => {
+                let deadline = now + DEFAULT_GRACE_PERIOD;
+                *guard = Some(deadline);
+                deadline
+            }
         }
     }
 }
@@ -108,8 +112,7 @@ impl<T: 'static> TaskTracker<T> {
     /// Signals all tasks to stop via the cancellation token and awaits their orderly completion.
     /// If graceful shutdown exceeds the 5-second deadline, remaining tasks are aborted.
     pub async fn shutdown_and_wait(&mut self) {
-        self.shutdown_and_wait_until(shared_shutdown_deadline())
-            .await;
+        self.shutdown_and_wait_until(ShutdownDeadline::get()).await;
     }
 
     /// Signals cancellation and awaits completion until a specified instant deadline.
@@ -151,15 +154,15 @@ mod tests {
 
     #[tokio::test]
     async fn nested_trackers_share_one_absolute_deadline() {
-        reset_shutdown_deadline();
-        let first = shared_shutdown_deadline();
+        ShutdownDeadline::reset();
+        let first = ShutdownDeadline::get();
         tokio::time::sleep(Duration::from_millis(10)).await;
-        let second = shared_shutdown_deadline();
+        let second = ShutdownDeadline::get();
         assert_eq!(
             first, second,
             "nested trackers must not restart the grace window"
         );
-        reset_shutdown_deadline();
+        ShutdownDeadline::reset();
     }
 
     #[tokio::test]

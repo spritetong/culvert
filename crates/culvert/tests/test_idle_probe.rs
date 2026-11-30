@@ -39,7 +39,7 @@ fn generate_test_quic_pki() -> (
 
 #[tokio::test]
 async fn probe_quinn_tunnel_stream_poll_check_alive_blind_to_closed_stream() {
-    use culvert::backend::accept_one;
+    use culvert::backend::TransportListener;
     use culvert::config::model::{AppConfig, EndpointConfig, TlsConfig, TunnelMode};
     use culvert::dialer::endpoint::EndpointContext;
     use culvert::transport::h3::H3Connector;
@@ -58,7 +58,7 @@ async fn probe_quinn_tunnel_stream_poll_check_alive_blind_to_closed_stream() {
 
     let server_task = tokio::spawn(async move {
         // Accept the raw QUIC stream
-        let (stream, metadata) = accept_one(&mut listener).await.unwrap();
+        let (stream, metadata) = listener.accept_one().await.unwrap();
         assert!(metadata.pool_idle);
         // Server immediately closes/drops the stream!
         drop(stream);
@@ -109,7 +109,7 @@ async fn probe_quinn_tunnel_stream_poll_check_alive_blind_to_closed_stream() {
 
 #[tokio::test]
 async fn probe_quinn_tunnel_stream_read_aborts_immediately_when_session_marked_dead() {
-    use culvert::backend::accept_one;
+    use culvert::backend::TransportListener;
     use culvert::config::model::{AppConfig, EndpointConfig, TlsConfig, TunnelMode};
     use culvert::dialer::endpoint::EndpointContext;
     use culvert::transport::h3::H3Connector;
@@ -127,7 +127,7 @@ async fn probe_quinn_tunnel_stream_read_aborts_immediately_when_session_marked_d
         H3Listener::bind(&listen_addr, Some(auth_token), None, server_rustls).unwrap();
 
     let server_task = tokio::spawn(async move {
-        let (stream, metadata) = accept_one(&mut listener).await.unwrap();
+        let (stream, metadata) = listener.accept_one().await.unwrap();
         assert!(metadata.pool_idle);
         // Server stays alive and silent without writing to stream
         tokio::time::sleep(Duration::from_secs(2)).await;

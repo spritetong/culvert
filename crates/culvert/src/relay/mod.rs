@@ -24,23 +24,28 @@ pub use duplex::{DuplexRelay, RelayClosing, RelayCounters};
 /// The caller owns the deadline: `IoTask` wraps `ClosingStage::run` in its own
 /// timeout, so this helper only polls the drain state machine and propagates
 /// genuine underlying I/O errors. It must never add a second, longer deadline.
-pub(super) async fn run_closing<R>(
-    mut relay: Option<R>,
-    reason: crate::core::state::CloseReason,
-    mut poll_drain: impl FnMut(
-        &mut R,
-        &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), crate::core::error::TaskError>>,
-    sync_counters: impl FnOnce(&R),
-) -> Result<(), crate::core::error::TaskError> {
-    if matches!(reason, crate::core::state::CloseReason::GracefulDrain)
-        && let Some(ref mut r) = relay
-    {
-        // Sync counters on drop as well so bytes flushed during drain are not
-        // lost if the caller cancels this future on Closing budget overrun.
-        let mut guard = std::mem::DropGuard::new(r, |r: &mut R| sync_counters(r));
-        std::future::poll_fn(|cx| poll_drain(&mut **guard, cx)).await?;
+pub(super) struct RelayDrain;
+
+impl RelayDrain {
+    pub(super) async fn run<R>(
+        mut relay: Option<R>,
+        reason: crate::core::state::CloseReason,
+        mut poll_drain: impl FnMut(
+            &mut R,
+            &mut std::task::Context<'_>,
+        )
+            -> std::task::Poll<Result<(), crate::core::error::TaskError>>,
+        sync_counters: impl FnOnce(&R),
+    ) -> Result<(), crate::core::error::TaskError> {
+        if matches!(reason, crate::core::state::CloseReason::GracefulDrain)
+            && let Some(ref mut r) = relay
+        {
+            // Sync counters on drop as well so bytes flushed during drain are not
+            // lost if the caller cancels this future on Closing budget overrun.
+            let mut guard = std::mem::DropGuard::new(r, |r: &mut R| sync_counters(r));
+            std::future::poll_fn(|cx| poll_drain(&mut **guard, cx)).await?;
+        }
+        drop(relay);
+        Ok(())
     }
-    drop(relay);
-    Ok(())
 }

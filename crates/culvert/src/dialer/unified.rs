@@ -43,6 +43,33 @@ impl DefaultDialer {
             dns_resolver,
         }
     }
+
+    async fn try_connect(
+        addr: SocketAddr,
+        timeout_dur: std::time::Duration,
+        bind_iface: Option<&str>,
+    ) -> Result<TcpStream, TunnelError> {
+        let connect_fut = async {
+            if let Some(iface) = bind_iface {
+                crate::platform::PlatformNet::validate_bind_interface(iface)?;
+                let socket = if addr.is_ipv6() {
+                    tokio::net::TcpSocket::new_v6().map_err(TunnelError::Io)?
+                } else {
+                    tokio::net::TcpSocket::new_v4().map_err(TunnelError::Io)?
+                };
+                let sock_ref = socket2::SockRef::from(&socket);
+                crate::platform::PlatformNet::bind_device(&sock_ref, iface)
+                    .map_err(TunnelError::Io)?;
+                return socket.connect(addr).await.map_err(TunnelError::Io);
+            }
+            TcpStream::connect(addr).await.map_err(TunnelError::Io)
+        };
+
+        match timeout(timeout_dur, connect_fut).await {
+            Ok(res) => res,
+            Err(_) => Err(TunnelError::ConnectTimeout(timeout_dur)),
+        }
+    }
 }
 
 impl Dialer for DefaultDialer {
@@ -53,7 +80,7 @@ impl Dialer for DefaultDialer {
     ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, TunnelError>> {
         Box::pin(async move {
             if let Some(ref iface) = self.config.bind_interface {
-                crate::platform::validate_bind_interface(iface)?;
+                crate::platform::PlatformNet::validate_bind_interface(iface)?;
             }
 
             let ips = self.dns_resolver.resolve(host).await?;
@@ -73,35 +100,9 @@ impl Dialer for DefaultDialer {
 
             let nodelay = self.config.tcp_nodelay.unwrap_or(true);
 
-            async fn try_connect(
-                addr: SocketAddr,
-                timeout_dur: std::time::Duration,
-                bind_iface: Option<&str>,
-            ) -> Result<TcpStream, TunnelError> {
-                let connect_fut = async {
-                    if let Some(iface) = bind_iface {
-                        crate::platform::validate_bind_interface(iface)?;
-                        let socket = if addr.is_ipv6() {
-                            tokio::net::TcpSocket::new_v6().map_err(TunnelError::Io)?
-                        } else {
-                            tokio::net::TcpSocket::new_v4().map_err(TunnelError::Io)?
-                        };
-                        let sock_ref = socket2::SockRef::from(&socket);
-                        crate::platform::bind_device(&sock_ref, iface).map_err(TunnelError::Io)?;
-                        return socket.connect(addr).await.map_err(TunnelError::Io);
-                    }
-                    TcpStream::connect(addr).await.map_err(TunnelError::Io)
-                };
-
-                match timeout(timeout_dur, connect_fut).await {
-                    Ok(res) => res,
-                    Err(_) => Err(TunnelError::ConnectTimeout(timeout_dur)),
-                }
-            }
-
             if ips.len() == 1 {
                 let addr = SocketAddr::new(ips[0], port);
-                let stream = try_connect(addr, connect_timeout, iface_opt).await?;
+                let stream = Self::try_connect(addr, connect_timeout, iface_opt).await?;
                 SocketTuner::tune_tcp_stream(&stream, nodelay).map_err(TunnelError::Io)?;
                 return Ok(Box::new(stream) as Box<dyn TunnelStream>);
             }
@@ -112,7 +113,7 @@ impl Dialer for DefaultDialer {
 
             let mut futs = FuturesUnordered::new();
             let first_addr = SocketAddr::new(ordered_ips[0], port);
-            futs.push(Box::pin(try_connect(
+            futs.push(Box::pin(Self::try_connect(
                 first_addr,
                 connect_timeout,
                 iface_opt,
@@ -140,7 +141,7 @@ impl Dialer for DefaultDialer {
                     _ = &mut delay, if next_idx < ordered_ips.len() => {
                         let next_addr = SocketAddr::new(ordered_ips[next_idx], port);
                         next_idx += 1;
-                        futs.push(Box::pin(try_connect(next_addr, connect_timeout, iface_opt)));
+                        futs.push(Box::pin(Self::try_connect(next_addr, connect_timeout, iface_opt)));
                         delay.as_mut().reset(tokio::time::Instant::now() + DEFAULT_HAPPY_EYEBALLS_DELAY);
                     }
                 }

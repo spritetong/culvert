@@ -354,7 +354,7 @@ async fn forward_runner_real_ws_server_e2e_pooled_and_recycled() {
 
     let client_listen = format!("127.0.0.1:{client_port}");
     let echo_target = format!("127.0.0.1:{echo_port}");
-    let tcp_frontend = frontend::bind(&MappingSpec::new(
+    let tcp_frontend = frontend::FrontendRegistry::bind(&MappingSpec::new(
         L4Protocol::Tcp,
         &client_listen,
         &echo_target,
@@ -492,7 +492,7 @@ async fn forward_runner_real_ws_udp_e2e() {
 
     let client_listen = format!("127.0.0.1:{client_udp_port}");
     let echo_target = format!("127.0.0.1:{echo_port}");
-    let udp_frontend = frontend::bind(&MappingSpec::new(
+    let udp_frontend = frontend::FrontendRegistry::bind(&MappingSpec::new(
         L4Protocol::Udp,
         &client_listen,
         &echo_target,
@@ -659,7 +659,7 @@ async fn forward_runner_real_h3_concurrent_streams_and_quic_shutdown() {
 
     let client_listen = format!("127.0.0.1:{client_port}");
     let echo_target = format!("127.0.0.1:{echo_port}");
-    let tcp_frontend = frontend::bind(&MappingSpec::new(
+    let tcp_frontend = frontend::FrontendRegistry::bind(&MappingSpec::new(
         L4Protocol::Tcp,
         &client_listen,
         &echo_target,

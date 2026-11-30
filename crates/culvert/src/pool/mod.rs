@@ -7,6 +7,4 @@
 
 pub mod activation;
 
-pub use activation::{
-    ActivationHeader, activate_and_verify_stream, decode_activation, encode_activation_with_proto,
-};
+pub use activation::ActivationHeader;

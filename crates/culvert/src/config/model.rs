@@ -56,14 +56,19 @@ pub enum QuicCongestion {
     NewReno,
 }
 
-/// Parses a UDS `chmod=` value. Socket modes are always octal: a plain `660`
-/// means `0o660`, never decimal 660. Accepts `0o660`, `0660` and `660`.
-pub fn parse_socket_mode(value: &str) -> Option<u32> {
-    let digits = value
-        .strip_prefix("0o")
-        .or_else(|| value.strip_prefix("0O"))
-        .unwrap_or(value);
-    u32::from_str_radix(digits, 8).ok().filter(|m| *m <= 0o7777)
+/// Socket file permission parsing helpers.
+pub struct SocketMode;
+
+impl SocketMode {
+    /// Parses a UDS `chmod=` value. Socket modes are always octal: a plain `660`
+    /// means `0o660`, never decimal 660. Accepts `0o660`, `0660` and `660`.
+    pub fn parse(value: &str) -> Option<u32> {
+        let digits = value
+            .strip_prefix("0o")
+            .or_else(|| value.strip_prefix("0O"))
+            .unwrap_or(value);
+        u32::from_str_radix(digits, 8).ok().filter(|m| *m <= 0o7777)
+    }
 }
 
 /// Parsed server listening specification.
@@ -145,7 +150,7 @@ impl ServerListenSpec {
                     (rest, None)
                 };
 
-                let socket_path = crate::platform::normalize_uds_path(path_part);
+                let socket_path = crate::io::addr::TargetAddr::normalize_uds_path(path_part);
                 let socket_path_str = socket_path.to_string_lossy().to_string();
                 if socket_path_str.is_empty() || socket_path_str == "/" {
                     return Err(crate::core::error::TunnelError::Config(format!(
@@ -167,7 +172,7 @@ impl ServerListenSpec {
                             };
                             http_path = Some(p);
                         } else if let Some(val) = param.strip_prefix("chmod=") {
-                            chmod = parse_socket_mode(val);
+                            chmod = SocketMode::parse(val);
                         }
                     }
                 }
@@ -187,30 +192,34 @@ impl ServerListenSpec {
     }
 }
 
-fn deserialize_one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany<T> {
-        One(T),
-        Many(Vec<T>),
+struct OneOrManyCodec;
+
+impl OneOrManyCodec {
+    fn deserialize<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+        T: serde::Deserialize<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany<T> {
+            One(T),
+            Many(Vec<T>),
+        }
+
+        match OneOrMany::deserialize(deserializer)? {
+            OneOrMany::One(s) => Ok(vec![s]),
+            OneOrMany::Many(vec) => Ok(vec),
+        }
     }
 
-    match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::One(s) => Ok(vec![s]),
-        OneOrMany::Many(vec) => Ok(vec),
+    fn serialize<S, T>(vec: &[T], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+        T: serde::Serialize,
+    {
+        vec.serialize(serializer)
     }
-}
-
-fn serialize_one_or_many<S, T>(vec: &[T], serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-    T: serde::Serialize,
-{
-    vec.serialize(serializer)
 }
 
 /// Server configuration for running as an ingress listener on VPS or cloud host.
@@ -220,8 +229,8 @@ pub struct ServerConfig {
     /// Ingress listening URLs (e.g. "ws://0.0.0.0:8080/tunnel", ["ws://...", "ws+unix:///run/a.sock"]).
     #[serde(
         default,
-        deserialize_with = "deserialize_one_or_many",
-        serialize_with = "serialize_one_or_many"
+        deserialize_with = "OneOrManyCodec::deserialize",
+        serialize_with = "OneOrManyCodec::serialize"
     )]
     pub listen: Vec<String>,
 
@@ -331,29 +340,31 @@ impl ServerConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
-    #[serde(default = "default_log_level")]
+    #[serde(default = "LogConfig::default_level")]
     pub level: String,
 
-    #[serde(default = "default_log_output")]
+    #[serde(default = "LogConfig::default_output")]
     pub output: String,
 
     #[serde(default)]
     pub no_color: bool,
 }
 
-fn default_log_level() -> String {
-    "info".to_string()
-}
+impl LogConfig {
+    fn default_level() -> String {
+        "info".to_string()
+    }
 
-fn default_log_output() -> String {
-    "stdout".to_string()
+    fn default_output() -> String {
+        "stdout".to_string()
+    }
 }
 
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
-            level: default_log_level(),
-            output: default_log_output(),
+            level: Self::default_level(),
+            output: Self::default_output(),
             no_color: false,
         }
     }
@@ -953,55 +964,59 @@ pub struct PortMappingConfig {
 pub struct TunnelRetryConfig {
     #[serde(
         default,
-        deserialize_with = "deserialize_optional_duration",
-        serialize_with = "serialize_optional_duration"
+        deserialize_with = "OptionalDurationCodec::deserialize",
+        serialize_with = "OptionalDurationCodec::serialize"
     )]
     pub delay: Option<Duration>,
     pub max_retries: Option<usize>,
 }
 
-fn deserialize_optional_duration<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum DurHelper {
-        Str(String),
-        Secs(u64),
-    }
+struct OptionalDurationCodec;
 
-    match Option::<DurHelper>::deserialize(deserializer)? {
-        Some(DurHelper::Str(s)) => {
-            let s = s.trim();
-            if let Some(stripped) = s.strip_suffix("ms") {
-                stripped
-                    .parse::<u64>()
-                    .map(|ms| Some(Duration::from_millis(ms)))
-                    .map_err(serde::de::Error::custom)
-            } else if let Some(stripped) = s.strip_suffix('s') {
-                stripped
-                    .parse::<u64>()
-                    .map(|sec| Some(Duration::from_secs(sec)))
-                    .map_err(serde::de::Error::custom)
-            } else {
-                s.parse::<u64>()
-                    .map(|sec| Some(Duration::from_secs(sec)))
-                    .map_err(serde::de::Error::custom)
-            }
+impl OptionalDurationCodec {
+    fn deserialize<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum DurHelper {
+            Str(String),
+            Secs(u64),
         }
-        Some(DurHelper::Secs(secs)) => Ok(Some(Duration::from_secs(secs))),
-        None => Ok(None),
-    }
-}
 
-fn serialize_optional_duration<S>(opt: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match opt {
-        Some(d) => serializer.serialize_str(&format!("{}s", d.as_secs())),
-        None => serializer.serialize_none(),
+        match Option::<DurHelper>::deserialize(deserializer)? {
+            Some(DurHelper::Str(s)) => {
+                let s = s.trim();
+                if let Some(stripped) = s.strip_suffix("ms") {
+                    stripped
+                        .parse::<u64>()
+                        .map(|ms| Some(Duration::from_millis(ms)))
+                        .map_err(serde::de::Error::custom)
+                } else if let Some(stripped) = s.strip_suffix('s') {
+                    stripped
+                        .parse::<u64>()
+                        .map(|sec| Some(Duration::from_secs(sec)))
+                        .map_err(serde::de::Error::custom)
+                } else {
+                    s.parse::<u64>()
+                        .map(|sec| Some(Duration::from_secs(sec)))
+                        .map_err(serde::de::Error::custom)
+                }
+            }
+            Some(DurHelper::Secs(secs)) => Ok(Some(Duration::from_secs(secs))),
+            None => Ok(None),
+        }
+    }
+
+    fn serialize<S>(opt: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match opt {
+            Some(d) => serializer.serialize_str(&format!("{}s", d.as_secs())),
+            None => serializer.serialize_none(),
+        }
     }
 }
 
@@ -1098,7 +1113,7 @@ pub struct MultiplexConfig {
     pub enabled: bool,
 
     /// Maximum concurrent logical streams over a single underlying transport (default: 128).
-    #[serde(default = "default_mux_max_streams")]
+    #[serde(default = "MultiplexConfig::default_max_streams")]
     pub max_streams: usize,
 
     /// Enable frame padding to obfuscate packet length distributions.
@@ -1106,8 +1121,10 @@ pub struct MultiplexConfig {
     pub padding: bool,
 }
 
-fn default_mux_max_streams() -> usize {
-    128
+impl MultiplexConfig {
+    fn default_max_streams() -> usize {
+        128
+    }
 }
 
 /// Endpoint definition supporting either a simple URL or detailed context.
@@ -1247,14 +1264,14 @@ mod tests {
 
     #[test]
     fn socket_modes_are_always_octal() {
-        assert_eq!(parse_socket_mode("660"), Some(0o660));
-        assert_eq!(parse_socket_mode("0660"), Some(0o660));
-        assert_eq!(parse_socket_mode("0o660"), Some(0o660));
-        assert_eq!(parse_socket_mode("0O660"), Some(0o660));
-        assert_eq!(parse_socket_mode("7777"), Some(0o7777));
-        assert_eq!(parse_socket_mode("10000"), None, "mode above 0o7777");
-        assert_eq!(parse_socket_mode("888"), None, "non-octal digit");
-        assert_eq!(parse_socket_mode(""), None);
+        assert_eq!(SocketMode::parse("660"), Some(0o660));
+        assert_eq!(SocketMode::parse("0660"), Some(0o660));
+        assert_eq!(SocketMode::parse("0o660"), Some(0o660));
+        assert_eq!(SocketMode::parse("0O660"), Some(0o660));
+        assert_eq!(SocketMode::parse("7777"), Some(0o7777));
+        assert_eq!(SocketMode::parse("10000"), None, "mode above 0o7777");
+        assert_eq!(SocketMode::parse("888"), None, "non-octal digit");
+        assert_eq!(SocketMode::parse(""), None);
     }
 
     #[test]

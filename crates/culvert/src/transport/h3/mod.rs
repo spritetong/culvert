@@ -158,71 +158,77 @@ impl QuicSessionHandle {
     }
 }
 
-fn effective_mtu(quic: &QuicConfig) -> u16 {
-    quic.mtu_upper_bound.unwrap_or(DEFAULT_QUIC_MTU_UPPER_BOUND)
-}
+/// QUIC endpoint and transport tuning helpers.
+pub(crate) struct QuicTransportTuning;
 
-/// Endpoint-level QUIC socket configuration. `max_udp_payload_size` is also
-/// advertised to the peer, so it must be set on listeners and connectors alike.
-pub(crate) fn quic_endpoint_config(
-    quic: &QuicConfig,
-) -> Result<quinn::EndpointConfig, TunnelError> {
-    let mut config = quinn::EndpointConfig::default();
-    let mtu = effective_mtu(quic);
-    config
-        .max_udp_payload_size(mtu)
-        .map_err(|e| TunnelError::Config(format!("Invalid quic.mtu_upper_bound {}: {}", mtu, e)))?;
-    Ok(config)
-}
-
-/// Applies the exposed QUIC transport knobs and tunes parameters for resilient
-/// WAN and weak network operation.
-pub(crate) fn apply_quic_config(config: &mut quinn::TransportConfig, quic: &QuicConfig) {
-    let mut discovery = quinn::MtuDiscoveryConfig::default();
-    discovery.upper_bound(effective_mtu(quic));
-    config.mtu_discovery_config(Some(discovery));
-
-    // Immediate ACK is opt-in (defaults to false) to adhere to RFC 9000 delayed ACK
-    // behavior, protecting asymmetric and weak network uplinks from ACK saturation.
-    if quic.immediate_ack.unwrap_or(false) {
-        let mut ack = quinn::AckFrequencyConfig::default();
-        ack.ack_eliciting_threshold(quinn::VarInt::from_u32(
-            DEFAULT_QUIC_ACK_ELICITING_THRESHOLD,
-        ));
-        ack.max_ack_delay(Some(std::time::Duration::ZERO));
-        ack.reordering_threshold(quinn::VarInt::from_u32(
-            DEFAULT_QUIC_ACK_REORDERING_THRESHOLD,
-        ));
-        config.ack_frequency_config(Some(ack));
-    } else {
-        config.ack_frequency_config(None);
+impl QuicTransportTuning {
+    fn effective_mtu(quic: &QuicConfig) -> u16 {
+        quic.mtu_upper_bound.unwrap_or(DEFAULT_QUIC_MTU_UPPER_BOUND)
     }
 
-    // Default to BBR congestion control: model-based rate/RTT tracking is vastly
-    // superior to loss-based Cubic on jittery, lossy, and bufferbloated weak networks.
-    match quic.congestion.unwrap_or_default() {
-        QuicCongestion::Bbr => {
-            config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        }
-        QuicCongestion::Cubic => {
-            config
-                .congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
-        }
-        QuicCongestion::NewReno => {
-            config.congestion_controller_factory(Arc::new(
-                quinn::congestion::NewRenoConfig::default(),
+    /// Endpoint-level QUIC socket configuration. `max_udp_payload_size` is also
+    /// advertised to the peer, so it must be set on listeners and connectors alike.
+    pub(crate) fn endpoint_config(quic: &QuicConfig) -> Result<quinn::EndpointConfig, TunnelError> {
+        let mut config = quinn::EndpointConfig::default();
+        let mtu = Self::effective_mtu(quic);
+        config.max_udp_payload_size(mtu).map_err(|e| {
+            TunnelError::Config(format!("Invalid quic.mtu_upper_bound {}: {}", mtu, e))
+        })?;
+        Ok(config)
+    }
+
+    /// Applies the exposed QUIC transport knobs and tunes parameters for resilient
+    /// WAN and weak network operation.
+    pub(crate) fn apply_config(config: &mut quinn::TransportConfig, quic: &QuicConfig) {
+        let mut discovery = quinn::MtuDiscoveryConfig::default();
+        discovery.upper_bound(Self::effective_mtu(quic));
+        config.mtu_discovery_config(Some(discovery));
+
+        // Immediate ACK is opt-in (defaults to false) to adhere to RFC 9000 delayed ACK
+        // behavior, protecting asymmetric and weak network uplinks from ACK saturation.
+        if quic.immediate_ack.unwrap_or(false) {
+            let mut ack = quinn::AckFrequencyConfig::default();
+            ack.ack_eliciting_threshold(quinn::VarInt::from_u32(
+                DEFAULT_QUIC_ACK_ELICITING_THRESHOLD,
             ));
+            ack.max_ack_delay(Some(std::time::Duration::ZERO));
+            ack.reordering_threshold(quinn::VarInt::from_u32(
+                DEFAULT_QUIC_ACK_REORDERING_THRESHOLD,
+            ));
+            config.ack_frequency_config(Some(ack));
+        } else {
+            config.ack_frequency_config(None);
         }
+
+        // Default to BBR congestion control: model-based rate/RTT tracking is vastly
+        // superior to loss-based Cubic on jittery, lossy, and bufferbloated weak networks.
+        match quic.congestion.unwrap_or_default() {
+            QuicCongestion::Bbr => {
+                config.congestion_controller_factory(Arc::new(
+                    quinn::congestion::BbrConfig::default(),
+                ));
+            }
+            QuicCongestion::Cubic => {
+                config.congestion_controller_factory(Arc::new(
+                    quinn::congestion::CubicConfig::default(),
+                ));
+            }
+            QuicCongestion::NewReno => {
+                config.congestion_controller_factory(Arc::new(
+                    quinn::congestion::NewRenoConfig::default(),
+                ));
+            }
+        }
+
+        // Weak network enhancements:
+        // 1. Enable fair queuing across concurrent send streams so bulk transfers do not
+        //    starve control messages or heartbeat probes on bandwidth-constrained links.
+        config.send_fairness(true);
+
+        // 2. Expand crypto buffer to 64 KiB so multi-flight handshakes and reordered
+        //    crypto frames under high packet loss do not exhaust buffer space.
+        config.crypto_buffer_size(64 * 1024);
     }
-
-    // Weak network enhancements:
-    // 1. Enable fair queuing across concurrent send streams so bulk transfers do not
-    //    starve control messages or heartbeat probes on bandwidth-constrained links.
-    config.send_fairness(true);
-
-    // 2. Expand crypto buffer to 64 KiB so multi-flight handshakes and reordered
-    //    crypto frames under high packet loss do not exhaust buffer space.
-    config.crypto_buffer_size(64 * 1024);
 }
 
 /// HTTP/3 transport driver handling `h3`, `https`, and `quic` schemes.
@@ -317,7 +323,7 @@ mod tests {
             mtu_upper_bound: Some(8192),
             ..Default::default()
         };
-        let cfg = quic_endpoint_config(&quic);
+        let cfg = QuicTransportTuning::endpoint_config(&quic);
         assert!(cfg.is_ok());
     }
 
@@ -327,7 +333,7 @@ mod tests {
             mtu_upper_bound: Some(100),
             ..Default::default()
         };
-        let cfg = quic_endpoint_config(&quic);
+        let cfg = QuicTransportTuning::endpoint_config(&quic);
         assert!(cfg.is_err());
     }
 

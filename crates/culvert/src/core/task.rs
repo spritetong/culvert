@@ -6,9 +6,7 @@
 //! `Empty`, `Idle` (local keepalive/eviction), `Connecting`, `Active`, and `Closing`.
 //! All comments and docstrings must be in English.
 
-use crate::consts::{
-    POOL_HEARTBEAT_TICK_INTERVAL, POOL_HEARTBEAT_TIMEOUT, reverse_pool_expiration_margin,
-};
+use crate::consts::{POOL_HEARTBEAT_TICK_INTERVAL, POOL_HEARTBEAT_TIMEOUT, ReverseTiming};
 use crate::core::coordinator::Microtask;
 use crate::core::error::TaskError;
 use crate::core::stage::{ActiveStage, ClosingStage, ConnectingContext, TaskWorkflow};
@@ -16,7 +14,7 @@ use crate::core::state::{
     CloseReason, ExternalState, IdleId, IdlePolicy, JobId, PooledTransport, TaskDirective, TaskId,
     TaskOutcome,
 };
-use crate::io::stream::{HeartbeatStatus, activity_now_ms, heartbeat_timing};
+use crate::io::stream::{HeartbeatStatus, StreamActivity};
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
@@ -462,7 +460,7 @@ impl<W: TaskWorkflow> IoTask<W> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let max_age_sleep = policy.max_idle_age.map(|max_age| {
-            let margin = reverse_pool_expiration_margin(max_age);
+            let margin = ReverseTiming::pool_expiration_margin(max_age);
             let effective = max_age.saturating_sub(margin);
             Box::pin(tokio::time::sleep_until((enqueued_at + effective).into()))
         });
@@ -488,9 +486,9 @@ impl<W: TaskWorkflow> IoTask<W> {
                         return IdleExitReason::Dead(transport.session_id);
                     }
 
-                    let (probe, expired) = heartbeat_timing(
+                    let (probe, expired) = StreamActivity::heartbeat_timing(
                         transport.stream.last_activity_ms(),
-                        activity_now_ms(),
+                        StreamActivity::now_ms(),
                         policy.heartbeat_interval,
                         policy.idle_timeout,
                     );

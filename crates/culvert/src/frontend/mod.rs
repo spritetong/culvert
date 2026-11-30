@@ -58,6 +58,28 @@ impl FrontendRegistry {
         }
     }
 
+    /// Returns the process-wide frontend registry, seeded with TCP/UDS and UDP frontends.
+    pub fn global() -> &'static Self {
+        static REGISTRY: OnceLock<FrontendRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| {
+            let registry = Self::new();
+            registry.register(Arc::new(tcp::TcpFrontendFactory));
+            registry.register(Arc::new(udp::UdpFrontendFactory));
+            registry
+        })
+    }
+
+    /// Binds a mapping spec through the process-wide registry.
+    pub async fn bind(spec: &MappingSpec) -> Result<Box<dyn Frontend>, TunnelError> {
+        let factory = Self::global().lookup(spec.protocol).ok_or_else(|| {
+            TunnelError::UnsupportedChannel(format!(
+                "no frontend registered for {:?} port mapping",
+                spec.protocol
+            ))
+        })?;
+        factory.bind(spec.clone()).await
+    }
+
     pub fn register(&self, factory: Arc<dyn FrontendFactory>) {
         self.factories.write().insert(factory.protocol(), factory);
     }
@@ -71,28 +93,6 @@ impl Default for FrontendRegistry {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Returns the process-wide frontend registry, seeded with TCP/UDS and UDP frontends.
-pub fn frontend_registry() -> &'static FrontendRegistry {
-    static REGISTRY: OnceLock<FrontendRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        let registry = FrontendRegistry::new();
-        registry.register(Arc::new(tcp::TcpFrontendFactory));
-        registry.register(Arc::new(udp::UdpFrontendFactory));
-        registry
-    })
-}
-
-/// Binds a mapping spec through the registry.
-pub async fn bind(spec: &MappingSpec) -> Result<Box<dyn Frontend>, TunnelError> {
-    let factory = frontend_registry().lookup(spec.protocol).ok_or_else(|| {
-        TunnelError::UnsupportedChannel(format!(
-            "no frontend registered for {:?} port mapping",
-            spec.protocol
-        ))
-    })?;
-    factory.bind(spec.clone()).await
 }
 
 const FRONTEND_ACCEPT_BACKOFF_BASE: Duration = Duration::from_millis(10);
@@ -139,72 +139,72 @@ impl AcceptBackoff {
             _ = tokio::time::sleep(delay) => true,
         }
     }
-}
 
-/// Returns `true` when an OS I/O error indicates a permanent socket/config failure
-/// rather than a transient resource exhaustion (`EMFILE`, `ENOBUFS`, etc.) or peer reset.
-pub(crate) fn is_unrecoverable_io_error(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::InvalidInput
-            | io::ErrorKind::PermissionDenied
-            | io::ErrorKind::AddrInUse
-            | io::ErrorKind::AddrNotAvailable
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::Unsupported
-            | io::ErrorKind::NotFound
-    )
-}
-
-/// Returns `true` when a frontend accept error is permanent and should abort the accept loop.
-pub(crate) fn is_unrecoverable_accept_error(err: &TunnelError) -> bool {
-    match err {
-        TunnelError::Io(io_err) => is_unrecoverable_io_error(io_err),
-        other => other.is_permanent(),
+    /// Returns `true` when an OS I/O error indicates a permanent socket/config failure
+    /// rather than a transient resource exhaustion (`EMFILE`, `ENOBUFS`, etc.) or peer reset.
+    pub(crate) fn is_unrecoverable_io_error(err: &io::Error) -> bool {
+        matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput
+                | io::ErrorKind::PermissionDenied
+                | io::ErrorKind::AddrInUse
+                | io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::Unsupported
+                | io::ErrorKind::NotFound
+        )
     }
-}
 
-/// Awaits the next accepted frontend connection/flow or shutdown, backing off on
-/// recoverable accept errors and failing fast on unrecoverable errors.
-pub(crate) async fn next_frontend_accept(
-    frontend: &mut dyn Frontend,
-    accept_slot: &mut ReusableFutureRef<'static, FrontendOutput>,
-    backoff: &mut AcceptBackoff,
-    shutdown_token: &CancellationToken,
-    label: &str,
-) -> Result<Option<FrontendAccept>, TunnelError> {
-    loop {
-        if accept_slot.is_empty() {
-            frontend.accept(accept_slot);
+    /// Returns `true` when a frontend accept error is permanent and should abort the accept loop.
+    pub(crate) fn is_unrecoverable_accept_error(err: &TunnelError) -> bool {
+        match err {
+            TunnelError::Io(io_err) => Self::is_unrecoverable_io_error(io_err),
+            other => other.is_permanent(),
         }
+    }
 
-        tokio::select! {
-            biased;
-            _ = shutdown_token.cancelled() => return Ok(None),
-            accept_res = &mut *accept_slot => {
-                match accept_res {
-                    Ok(accepted) => {
-                        backoff.reset();
-                        return Ok(Some(accepted));
-                    }
-                    Err(TunnelError::Shutdown) => return Ok(None),
-                    Err(err) if shutdown_token.is_cancelled() => {
-                        tracing::debug!(error = %err, "{label} accept ended during shutdown");
-                        return Ok(None);
-                    }
-                    Err(err) if is_unrecoverable_accept_error(&err) => {
-                        tracing::error!(error = %err, "{label} accept hit unrecoverable error");
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        let delay = backoff.next_delay();
-                        tracing::warn!(
-                            error = %err,
-                            backoff = ?delay,
-                            "{label} accept failed; backing off before retry"
-                        );
-                        if !backoff.sleep_cancel(delay, shutdown_token).await {
+    /// Awaits the next accepted frontend connection/flow or shutdown, backing off on
+    /// recoverable accept errors and failing fast on unrecoverable errors.
+    pub(crate) async fn next_frontend_accept(
+        frontend: &mut dyn Frontend,
+        accept_slot: &mut ReusableFutureRef<'static, FrontendOutput>,
+        backoff: &mut Self,
+        shutdown_token: &CancellationToken,
+        label: &str,
+    ) -> Result<Option<FrontendAccept>, TunnelError> {
+        loop {
+            if accept_slot.is_empty() {
+                frontend.accept(accept_slot);
+            }
+
+            tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => return Ok(None),
+                accept_res = &mut *accept_slot => {
+                    match accept_res {
+                        Ok(accepted) => {
+                            backoff.reset();
+                            return Ok(Some(accepted));
+                        }
+                        Err(TunnelError::Shutdown) => return Ok(None),
+                        Err(err) if shutdown_token.is_cancelled() => {
+                            tracing::debug!(error = %err, "{label} accept ended during shutdown");
                             return Ok(None);
+                        }
+                        Err(err) if Self::is_unrecoverable_accept_error(&err) => {
+                            tracing::error!(error = %err, "{label} accept hit unrecoverable error");
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            let delay = backoff.next_delay();
+                            tracing::warn!(
+                                error = %err,
+                                backoff = ?delay,
+                                "{label} accept failed; backing off before retry"
+                            );
+                            if !backoff.sleep_cancel(delay, shutdown_token).await {
+                                return Ok(None);
+                            }
                         }
                     }
                 }
@@ -228,13 +228,13 @@ mod tests {
             listen: format!("127.0.0.1:{}", port),
             target: "127.0.0.1:9".into(),
         };
-        let mut fe = bind(&spec).await.unwrap();
+        let mut fe = FrontendRegistry::bind(&spec).await.unwrap();
         fe.shutdown().await;
     }
 
     #[test]
     fn test_registry_seeds_tcp_and_udp() {
-        assert!(frontend_registry().lookup(L4Protocol::Tcp).is_some());
-        assert!(frontend_registry().lookup(L4Protocol::Udp).is_some());
+        assert!(FrontendRegistry::global().lookup(L4Protocol::Tcp).is_some());
+        assert!(FrontendRegistry::global().lookup(L4Protocol::Udp).is_some());
     }
 }

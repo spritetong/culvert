@@ -13,7 +13,7 @@ use culvert::core::error::TaskError;
 use culvert::core::stage::ConnectingContext;
 use culvert::core::stage::TaskWorkflow;
 use culvert::core::state::{TaskOutcome, TunnelPhase};
-use culvert::core::stream::{HeartbeatStatus, TunnelStream, activity_now_ms};
+use culvert::core::stream::{HeartbeatStatus, StreamActivity, TunnelStream};
 use culvert::relay::{ChannelRelay, DuplexRelay, RelayCounters};
 use std::io;
 use std::pin::Pin;
@@ -211,7 +211,7 @@ async fn duplex_relay_idle_timeout_reports_failure_and_recycles() {
 
     let stale_a = AgedStream {
         inner: a,
-        activity_ms: activity_now_ms().saturating_sub(500),
+        activity_ms: StreamActivity::now_ms().saturating_sub(500),
         dead: Arc::new(AtomicBool::new(false)),
     };
 
@@ -580,7 +580,7 @@ async fn datagram_stream_pending_flush_does_not_exit_on_idle_timeout() {
                 written: Arc::clone(&written),
                 flushed: Arc::clone(&flushed),
                 waker: Arc::clone(&waker),
-                activity_ms: activity_now_ms(),
+                activity_ms: StreamActivity::now_ms(),
             },
         })
         .await

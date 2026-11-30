@@ -10,9 +10,7 @@ use crate::core::error::TaskError;
 use crate::core::stage::{ActiveStage, ClosingStage};
 use crate::core::state::CloseReason;
 use crate::io::channel::{Datagram, DatagramIo};
-use crate::io::stream::{
-    HeartbeatStatus, StreamCaps, TunnelStream, activity_now_ms, heartbeat_timing,
-};
+use crate::io::stream::{HeartbeatStatus, StreamActivity, StreamCaps, TunnelStream};
 use crate::relay::datagram_queue::{DATAGRAM_BATCH_SIZE, DatagramQueue};
 use crate::relay::duplex::RelayCounters;
 use bytes::{Bytes, BytesMut};
@@ -21,8 +19,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::ReadBuf;
 use tokio::time::Sleep;
+use tokio_util::io::poll_read_buf;
 
 /// Length-prefixed datagram <-> byte-stream relay implementing `ActiveStage`.
 pub struct DatagramStreamRelay {
@@ -38,7 +36,6 @@ pub struct DatagramStreamRelay {
     dgram_read_done: bool,
     stream_write_shutdown: bool,
     rx_buf: BytesMut,
-    read_scratch: Vec<u8>,
     pending_dgrams: DatagramQueue,
     stream_read_done: bool,
     dgram_to_stream_bytes: u64,
@@ -80,14 +77,13 @@ impl DatagramStreamRelay {
             dgram_read_done: false,
             stream_write_shutdown: false,
             rx_buf: BytesMut::with_capacity(RELAY_BUFFER_SIZE),
-            read_scratch: vec![0u8; RELAY_BUFFER_SIZE],
             pending_dgrams: DatagramQueue::new(),
             stream_read_done: false,
             dgram_to_stream_bytes: 0,
             heartbeat_interval,
             idle_timeout,
             tick_interval,
-            pump_start_ms: activity_now_ms(),
+            pump_start_ms: StreamActivity::now_ms(),
             last_dgram_activity: Instant::now(),
             heartbeat_timer: Box::pin(tokio::time::sleep(tick_interval)),
             stream_is_first,
@@ -128,12 +124,12 @@ impl DatagramStreamRelay {
             return Poll::Ready(Ok(()));
         }
         if !self.stream_read_done {
-            let now_ms = activity_now_ms();
+            let now_ms = StreamActivity::now_ms();
             let effective_activity = self
                 .stream
                 .last_activity_ms()
                 .map(|ts| ts.max(self.pump_start_ms));
-            let (probe, expired) = heartbeat_timing(
+            let (probe, expired) = StreamActivity::heartbeat_timing(
                 effective_activity,
                 now_ms,
                 self.heartbeat_interval,
@@ -282,17 +278,17 @@ impl DatagramStreamRelay {
         }
 
         if !self.stream_read_done && !drain_only && self.pending_dgrams.can_accept_stream_frame() {
-            let mut read_buf = ReadBuf::new(&mut self.read_scratch);
-            match Pin::new(&mut *self.stream).poll_read(cx, &mut read_buf) {
-                Poll::Ready(Ok(())) => {
-                    let filled = read_buf.filled();
-                    if filled.is_empty() {
-                        self.stream_read_done = true;
-                    } else {
-                        self.rx_buf.extend_from_slice(filled);
-                        if let Err(err) = self.pending_dgrams.decode_frames(&mut self.rx_buf) {
-                            return Poll::Ready(Err(TaskError::StageFailed(err.to_string())));
-                        }
+            if self.rx_buf.capacity() - self.rx_buf.len() < RELAY_BUFFER_SIZE {
+                self.rx_buf.reserve(RELAY_BUFFER_SIZE);
+            }
+            match poll_read_buf(Pin::new(&mut *self.stream), cx, &mut self.rx_buf) {
+                Poll::Ready(Ok(0)) => {
+                    self.stream_read_done = true;
+                    progress = true;
+                }
+                Poll::Ready(Ok(_)) => {
+                    if let Err(err) = self.pending_dgrams.decode_frames(&mut self.rx_buf) {
+                        return Poll::Ready(Err(TaskError::StageFailed(err.to_string())));
                     }
                     progress = true;
                 }
@@ -389,7 +385,7 @@ impl ClosingStage for DatagramStreamClosing {
         let relay = self.relay.take();
         let reason = self.reason;
 
-        super::run_closing(
+        super::RelayDrain::run(
             relay,
             reason,
             |r, cx| r.poll_step_inner(cx, true),

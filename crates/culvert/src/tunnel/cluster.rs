@@ -9,14 +9,14 @@
 use crate::config::model::{PortMappingConfig, TunnelConfig, TunnelMode};
 use crate::consts::{
     DEFAULT_RELAY_DRAIN_TIMEOUT, POOL_BACKOFF_ACTIVE_WAITERS_MAX, POOL_BACKOFF_BASE,
-    REVERSE_CONTROL_TARGET_HOST, clamp_reverse_pool_size,
+    REVERSE_CONTROL_TARGET_HOST, ReverseTiming,
 };
 use crate::core::coordinator::{Coordinator, CoordinatorHandle};
 use crate::core::error::TunnelError;
 use crate::core::state::CoordinatorConfig;
 use crate::dialer::endpoint::EndpointContext;
-use crate::frontend::{self, Frontend, FrontendOutput};
-use crate::io::addr::{L4Protocol, MappingSpec, TargetAddr, parse_target_addr};
+use crate::frontend::{AcceptBackoff, Frontend, FrontendOutput};
+use crate::io::addr::{L4Protocol, MappingSpec, TargetAddr};
 use crate::transport::{TransportConnector, TransportRegistry};
 use crate::tunnel::forward::{ForwardInput, ForwardWorkflow};
 use crate::tunnel::reverse::{
@@ -45,7 +45,7 @@ struct SharedReversePoolRunner {
 
 impl SharedReversePoolRunner {
     async fn run(self, cancel_token: CancellationToken) -> Result<(), TunnelError> {
-        let size = clamp_reverse_pool_size(Some(self.pool_size)).unwrap_or(0);
+        let size = ReverseTiming::clamp_pool_size(Some(self.pool_size)).unwrap_or(0);
         if size == 0 {
             return Ok(());
         }
@@ -240,8 +240,11 @@ impl TunnelCluster {
                             "missing shared forward coordinator".into(),
                         ));
                     };
-                    let fe = frontend::bind(&MappingSpec::new(protocol, &listen, &target)).await?;
-                    let target_parsed = parse_target_addr(&target)?;
+                    let fe = crate::frontend::FrontendRegistry::bind(&MappingSpec::new(
+                        protocol, &listen, &target,
+                    ))
+                    .await?;
+                    let target_parsed = TargetAddr::parse(&target)?;
                     let relay_idle = match protocol {
                         L4Protocol::Tcp => idle_timeout,
                         L4Protocol::Udp => udp_idle_timeout.unwrap_or(default_udp_idle),
@@ -362,7 +365,7 @@ impl TunnelCluster {
         let mut accept_backoff = crate::frontend::AcceptBackoff::default();
 
         let accept_res: Result<(), TunnelError> = loop {
-            match crate::frontend::next_frontend_accept(
+            match AcceptBackoff::next_frontend_accept(
                 &mut *frontend,
                 &mut accept_slot,
                 &mut accept_backoff,

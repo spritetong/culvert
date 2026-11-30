@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use culvert::backend::accept_one;
 use culvert::config::model::{
     AppConfig, ClientAuthMode, EndpointConfig, MappingRuleConfig, ServerConfig, TlsConfig,
     TunnelMappingsConfig, TunnelMode,
@@ -138,7 +137,7 @@ async fn test_h3_transport_handshake_and_bidirectional_transfer() {
 
     // Spawn server accept task
     let server_task = tokio::spawn(async move {
-        let (mut stream, metadata) = accept_one(&mut listener).await.unwrap();
+        let (mut stream, metadata) = listener.accept_one().await.unwrap();
         assert_eq!(metadata.mode, TunnelMode::Forward);
         assert_eq!(metadata.session_id.as_deref(), Some("sess_h3_test_1"));
         assert_eq!(
@@ -252,7 +251,7 @@ async fn test_quic_raw_stream_bidirectional_transfer() {
     let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
 
     let server_task = tokio::spawn(async move {
-        let (mut stream, metadata) = accept_one(&mut listener).await.unwrap();
+        let (mut stream, metadata) = listener.accept_one().await.unwrap();
         assert_eq!(metadata.mode, TunnelMode::Forward);
         assert_eq!(metadata.session_id.as_deref(), Some("sess_quic_raw_1"));
 
@@ -324,7 +323,7 @@ async fn test_h3_stream_multiplexing_over_single_quic_connection() {
     // Spawn server accepting 3 streams
     let server_task = tokio::spawn(async move {
         for _ in 0..STREAMS {
-            let (mut stream, _) = accept_one(&mut listener).await.unwrap();
+            let (mut stream, _) = listener.accept_one().await.unwrap();
             tokio::spawn(async move {
                 let mut data = Vec::new();
                 read_to_end_timed(&mut stream, &mut data).await.unwrap();
@@ -856,7 +855,7 @@ async fn test_h3_sibling_streams_survive_sibling_abort() {
     // Server accepts multiple streams
     let server_task = tokio::spawn(async move {
         // Stream 1 handler: echo
-        let (mut stream1, _) = accept_one(&mut listener).await.unwrap();
+        let (mut stream1, _) = listener.accept_one().await.unwrap();
         let s1_handle = tokio::spawn(async move {
             let mut buf = vec![0u8; 16 * 1024];
             read_exact_timed(&mut stream1, &mut buf).await.unwrap();
@@ -866,7 +865,7 @@ async fn test_h3_sibling_streams_survive_sibling_abort() {
         });
 
         // Stream 2 handler: just accepted, then client will abruptly drop
-        let (mut stream2, _) = accept_one(&mut listener).await.unwrap();
+        let (mut stream2, _) = listener.accept_one().await.unwrap();
         let s2_handle = tokio::spawn(async move {
             let mut buf = [0u8; 1024];
             let _ = stream2.read(&mut buf).await;
@@ -933,7 +932,7 @@ async fn test_h3_stream_liveness_detects_closed_connection() {
         H3Listener::bind(&listen_addr, Some(auth_token), None, server_rustls).unwrap();
 
     let server_task = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = accept_one(&mut listener).await {
+        if let Ok((mut stream, _)) = listener.accept_one().await {
             // Keep stream open until client reads or terminates
             let mut buf = [0u8; 16];
             let _ = stream.read(&mut buf).await;
@@ -1161,7 +1160,7 @@ async fn test_h3_listener_dual_stack_port() {
     let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
 
     let server_task = tokio::spawn(async move {
-        let (mut stream, metadata) = accept_one(&mut listener).await.unwrap();
+        let (mut stream, metadata) = listener.accept_one().await.unwrap();
         assert_eq!(metadata.mode, TunnelMode::Forward);
 
         let mut buf = vec![0u8; 16];

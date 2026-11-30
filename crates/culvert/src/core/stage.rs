@@ -9,7 +9,6 @@ use crate::core::coordinator::Microtask;
 use crate::core::error::TaskError;
 use crate::core::state::{CloseReason, ExternalState, JobId, PooledTransport, TaskId, WaitResult};
 use std::future::Future;
-use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -49,7 +48,7 @@ pub trait ActiveStage: Send + 'static {
 pub struct ConnectingContext<'a> {
     task_id: TaskId,
     job_id: JobId,
-    initial_transport: Mutex<Option<PooledTransport>>,
+    initial_transport: Option<PooledTransport>,
     micro_tx: &'a mpsc::UnboundedSender<Microtask>,
 }
 
@@ -66,7 +65,7 @@ impl<'a> ConnectingContext<'a> {
         Self {
             task_id,
             job_id,
-            initial_transport: Mutex::new(initial_transport),
+            initial_transport,
             micro_tx,
         }
     }
@@ -87,7 +86,7 @@ impl<'a> ConnectingContext<'a> {
     /// directly from `Idle -> Connecting`.
     #[inline]
     pub fn take_transport(&mut self) -> Option<PooledTransport> {
-        self.initial_transport.get_mut().ok().and_then(Option::take)
+        self.initial_transport.take()
     }
 
     /// Requests a fresh transport from the Coordinator's dial/inbound pipeline up to `timeout`.

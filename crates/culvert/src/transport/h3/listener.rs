@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::{QuicSessionHandle, apply_quic_config, quic_endpoint_config};
+use super::{QuicSessionHandle, QuicTransportTuning};
 use crate::common::{CancelFutureExt, TimeoutOrCancel};
 use crate::config::model::{QuicConfig, TunnelMode};
 use crate::consts::{
@@ -39,29 +39,6 @@ use crate::transport::{
 };
 use reusable_future::ReusableFutureRef;
 
-/// Resolves a hostname listen address without pinning a Tokio worker.
-fn resolve_listen_socket_addr(
-    clean_addr: &str,
-    listen_addr: &str,
-) -> Result<SocketAddr, TunnelError> {
-    use std::net::ToSocketAddrs;
-
-    crate::transport::run_blocking_addr_op(|| {
-        clean_addr
-            .to_socket_addrs()
-            .map_err(|e| {
-                TunnelError::Config(format!("Invalid listen address '{}': {}", listen_addr, e))
-            })?
-            .next()
-            .ok_or_else(|| {
-                TunnelError::Config(format!(
-                    "Listen address '{}' resolved to no socket addresses",
-                    listen_addr
-                ))
-            })
-    })
-}
-
 type H3StreamReceiver =
     Arc<tokio::sync::Mutex<mpsc::Receiver<(Box<dyn TunnelStream>, StreamMetadata)>>>;
 
@@ -73,6 +50,29 @@ pub struct H3Listener {
 }
 
 impl H3Listener {
+    /// Resolves a hostname listen address without pinning a Tokio worker.
+    fn resolve_listen_socket_addr(
+        clean_addr: &str,
+        listen_addr: &str,
+    ) -> Result<SocketAddr, TunnelError> {
+        use std::net::ToSocketAddrs;
+
+        crate::transport::BlockingAddrResolver::run(|| {
+            clean_addr
+                .to_socket_addrs()
+                .map_err(|e| {
+                    TunnelError::Config(format!("Invalid listen address '{}': {}", listen_addr, e))
+                })?
+                .next()
+                .ok_or_else(|| {
+                    TunnelError::Config(format!(
+                        "Listen address '{}' resolved to no socket addresses",
+                        listen_addr
+                    ))
+                })
+        })
+    }
+
     /// Binds an `H3Listener` using an existing `rustls::ServerConfig`.
     pub fn bind(
         listen_addr: &str,
@@ -148,7 +148,7 @@ impl H3Listener {
             listen_addr
         };
 
-        let parsed_listen = crate::io::addr::parse_listen_addr(clean_addr)?;
+        let parsed_listen = crate::io::addr::ListenAddr::parse(clean_addr)?;
 
         let is_quic_listener = listen_addr.starts_with("quic://");
         let mut rustls_server = server_rustls_config;
@@ -216,16 +216,16 @@ impl H3Listener {
             .stream_receive_window(quinn::VarInt::from_u32(DEFAULT_QUIC_STREAM_RECEIVE_WINDOW));
         transport_config.receive_window(quinn::VarInt::from_u32(DEFAULT_QUIC_RECEIVE_WINDOW));
         transport_config.send_window(DEFAULT_QUIC_SEND_WINDOW);
-        apply_quic_config(&mut transport_config, quic);
+        QuicTransportTuning::apply_config(&mut transport_config, quic);
         server_config.transport_config(Arc::new(transport_config));
 
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TunnelError::Io(std::io::Error::other("No quinn runtime available")))?;
-        let endpoint_config = quic_endpoint_config(quic)?;
+        let endpoint_config = QuicTransportTuning::endpoint_config(quic)?;
         let quinn_endpoint = match parsed_listen {
             crate::io::addr::ListenAddr::DualStack(port) => {
-                let udp_socket =
-                    crate::platform::create_dual_stack_udp_socket(port).map_err(TunnelError::Io)?;
+                let udp_socket = crate::platform::PlatformNet::create_dual_stack_udp_socket(port)
+                    .map_err(TunnelError::Io)?;
                 quinn::Endpoint::new(
                     endpoint_config,
                     Some(server_config),
@@ -245,7 +245,8 @@ impl H3Listener {
                 .map_err(TunnelError::Io)?
             }
             crate::io::addr::ListenAddr::Domain(host, port) => {
-                let addr = resolve_listen_socket_addr(&format!("{}:{}", host, port), listen_addr)?;
+                let addr =
+                    Self::resolve_listen_socket_addr(&format!("{}:{}", host, port), listen_addr)?;
                 let udp_socket = std::net::UdpSocket::bind(addr).map_err(TunnelError::Io)?;
                 quinn::Endpoint::new(
                     endpoint_config,
@@ -467,10 +468,10 @@ impl H3Listener {
                                             format!("{}{}", AUTH_BEARER_PREFIX, token);
                                         let is_authed = auth_header
                                             .map(|h| {
-                                                crate::common::constant_time_token_eq(
+                                                crate::common::AuthToken::constant_time_eq(
                                                     h.as_bytes(),
                                                     expected_bearer.as_bytes(),
-                                                ) || crate::common::constant_time_token_eq(
+                                                ) || crate::common::AuthToken::constant_time_eq(
                                                     h.as_bytes(),
                                                     token.as_bytes(),
                                                 )
@@ -503,7 +504,7 @@ impl H3Listener {
                                         .headers()
                                         .get(HEADER_TUNNEL_TARGET)
                                         .and_then(|v| v.to_str().ok())
-                                        .and_then(|s| crate::io::addr::parse_target_addr(s).ok())
+                                        .and_then(|s| crate::io::addr::TargetAddr::parse(s).ok())
                                         .or_else(|| {
                                             req.headers()
                                                 .get(HEADER_TARGET_PATH)
@@ -683,7 +684,7 @@ impl H3Listener {
                                     let mut auth_buf = vec![0u8; auth_len];
                                     recv.read_exact(&mut auth_buf).await.map_err(|_| ())?;
                                     if let Some(ref token) = *auth_clone
-                                        && !token.is_empty() && !crate::common::constant_time_token_eq(auth_buf.as_slice(), token.as_bytes()) {
+                                        && !token.is_empty() && !crate::common::AuthToken::constant_time_eq(auth_buf.as_slice(), token.as_bytes()) {
                                             warn!("Raw QUIC authentication failed");
                                             return Err(());
                                         }

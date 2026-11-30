@@ -8,7 +8,7 @@
 use crate::core::coordinator::{Coordinator, CoordinatorHandle, CoordinatorSummary};
 use crate::core::error::TunnelError;
 use crate::core::state::CoordinatorConfig;
-use crate::frontend::{AcceptBackoff, Frontend, FrontendOutput, next_frontend_accept};
+use crate::frontend::{AcceptBackoff, Frontend, FrontendOutput};
 use crate::io::addr::{L4Protocol, TargetAddr};
 use crate::tunnel::reverse::visitor::{
     ReverseSignaler, ReverseVisitorInput, ReverseVisitorWorkflow,
@@ -134,7 +134,7 @@ impl ReverseServerRunner {
         let mut accept_backoff = AcceptBackoff::default();
 
         let accept_res: Result<(), TunnelError> = loop {
-            match next_frontend_accept(
+            match AcceptBackoff::next_frontend_accept(
                 &mut *self.frontend,
                 &mut accept_slot,
                 &mut accept_backoff,

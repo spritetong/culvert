@@ -44,7 +44,7 @@ impl Endpoint {
             } else {
                 (path_raw, None)
             };
-            let norm_path = crate::platform::normalize_uds_path(path_part);
+            let norm_path = crate::io::addr::TargetAddr::normalize_uds_path(path_part);
             let mut path_str = norm_path.to_string_lossy().to_string();
             if path_str.is_empty() {
                 path_str = "/".to_string();

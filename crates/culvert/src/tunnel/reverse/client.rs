@@ -9,8 +9,7 @@
 use crate::consts::{
     ACTIVATE_STREAM_ACK, DEFAULT_REVERSE_BACKOFF_INITIAL, DEFAULT_REVERSE_BACKOFF_MAX,
     DEFAULT_REVERSE_PROMOTE_WAIT, POOL_BACKOFF_ACTIVE_WAITERS_MAX, POOL_BACKOFF_BASE,
-    REVERSE_BACKOFF_RESET_THRESHOLD, REVERSE_CONTROL_TARGET_HOST, clamp_reverse_pool_size,
-    reverse_ack_timeout, reverse_activation_wait_timeout,
+    REVERSE_BACKOFF_RESET_THRESHOLD, REVERSE_CONTROL_TARGET_HOST, ReverseTiming,
 };
 use crate::control::{
     ControlMessage, SignalingChannel, SignalingConfig, SignalingRouter, SignalingSink,
@@ -19,55 +18,53 @@ use crate::core::coordinator::{Coordinator, CoordinatorHandle, CoordinatorSummar
 use crate::core::error::TaskError;
 use crate::core::error::TunnelError;
 use crate::core::stage::{ConnectingContext, TaskWorkflow};
-use crate::io::addr::{L4Protocol, ListenAddr, TargetAddr, parse_listen_addr, parse_target_addr};
+use crate::io::addr::{L4Protocol, ListenAddr, TargetAddr};
 use crate::io::channel::IoChannel;
-use crate::pool::activation::decode_activation;
+use crate::pool::activation::ActivationHeader;
 use crate::relay::{ChannelRelay, RelayCounters};
 use crate::transport::TransportConnector;
+use parking_lot::RwLock;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 /// Coordinates readiness between reverse mapping control registration and a shared reverse pool.
-#[derive(Default)]
 pub struct ReverseReadyNotifier {
-    is_ready: std::sync::atomic::AtomicBool,
-    notify: tokio::sync::Notify,
+    tx: watch::Sender<bool>,
+    rx: watch::Receiver<bool>,
+}
+
+impl Default for ReverseReadyNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ReverseReadyNotifier {
     /// Creates a new notifier initially in the unready state.
     pub fn new() -> Self {
-        Self::default()
+        let (tx, rx) = watch::channel(false);
+        Self { tx, rx }
     }
 
     /// Marks the control channel registered and wakes waiting pool workers.
     pub fn mark_ready(&self) {
-        self.is_ready
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.notify.notify_waiters();
+        let _ = self.tx.send_replace(true);
     }
 
     /// Waits until marked ready or `cancel_token` is cancelled; returns `false` if cancelled.
     pub async fn wait_ready(&self, cancel_token: &CancellationToken) -> bool {
-        loop {
-            let mut notified = std::pin::pin!(self.notify.notified());
-            notified.as_mut().enable();
-            if self.is_ready.load(std::sync::atomic::Ordering::Acquire) {
-                return true;
-            }
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => return false,
-                () = &mut notified => {
-                    if self.is_ready.load(std::sync::atomic::Ordering::Acquire) {
-                        return true;
-                    }
-                }
-            }
+        let mut rx = self.rx.clone();
+        if *rx.borrow() {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => false,
+            res = rx.wait_for(|&ready| ready) => res.is_ok(),
         }
     }
 }
@@ -99,7 +96,7 @@ impl SignalingAttachment {
         Self::default()
     }
 
-    pub async fn set(
+    pub fn set(
         &self,
         generation: u64,
         router: SignalingRouter,
@@ -107,7 +104,7 @@ impl SignalingAttachment {
         sig_config: SignalingConfig,
         cancel: CancellationToken,
     ) {
-        *self.inner.write().await = Some(SignalingAttachmentInner {
+        *self.inner.write() = Some(SignalingAttachmentInner {
             generation,
             router,
             sink,
@@ -116,31 +113,38 @@ impl SignalingAttachment {
         });
     }
 
-    pub async fn clear(&self) {
-        *self.inner.write().await = None;
+    pub fn clear(&self) {
+        *self.inner.write() = None;
     }
 
-    async fn try_promote(
+    fn try_promote(
         &self,
         generation: u64,
         stream: Box<dyn crate::core::stream::TunnelStream>,
     ) -> bool {
-        let guard = self.inner.read().await;
-        if let Some(ref att) = *guard
-            && att.generation == generation
-            && let Some(ref sink) = att.sink
-        {
-            let handle = SignalingChannel::spawn_with_event_sink(
-                stream,
-                att.sig_config,
-                sink.clone(),
-                att.cancel.child_token(),
-            );
-            att.router.attach(handle);
-            true
-        } else {
-            false
-        }
+        let promoted = {
+            let guard = self.inner.read();
+            guard.as_ref().and_then(|att| {
+                if att.generation == generation {
+                    att.sink.as_ref().map(|sink| {
+                        (
+                            att.router.clone(),
+                            sink.clone(),
+                            att.sig_config,
+                            att.cancel.child_token(),
+                        )
+                    })
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((router, sink, sig_config, cancel)) = promoted else {
+            return false;
+        };
+        let handle = SignalingChannel::spawn_with_event_sink(stream, sig_config, sink, cancel);
+        router.attach(handle);
+        true
     }
 }
 
@@ -214,7 +218,7 @@ impl ReverseClientWorkflow {
     ) -> Result<ChannelRelay, TaskError> {
         let dummy_target = TargetAddr::Domain(REVERSE_CONTROL_TARGET_HOST.to_string(), 0);
         self.pair_on_demand(
-            crate::platform::connect_target_channel(&target, protocol),
+            crate::platform::PlatformNet::connect_target_channel(&target, protocol),
             self.connector
                 .connect_with_protocol(&dummy_target, Some(&session_id), protocol),
         )
@@ -294,8 +298,9 @@ impl ReverseClientWorkflow {
         };
 
         let no_local_cancel = CancellationToken::new();
-        let wait_timeout = reverse_activation_wait_timeout(self.idle_timeout);
-        let hdr = match decode_activation(&mut stream, &no_local_cancel, wait_timeout).await {
+        let wait_timeout = ReverseTiming::activation_wait_timeout(self.idle_timeout);
+        let hdr = match ActivationHeader::decode(&mut stream, &no_local_cancel, wait_timeout).await
+        {
             Ok(Some(h)) => h,
             Ok(None) => {
                 if active_generation.load(std::sync::atomic::Ordering::Acquire) == generation {
@@ -320,7 +325,7 @@ impl ReverseClientWorkflow {
         }
 
         if hdr.is_promotion {
-            let _ = self.attachment.try_promote(generation, stream).await;
+            let _ = self.attachment.try_promote(generation, stream);
             if active_generation.load(std::sync::atomic::Ordering::Acquire) == generation {
                 let _ = replenish_tx.send(PrewarmSignal::RetryImmediately);
             }
@@ -329,7 +334,7 @@ impl ReverseClientWorkflow {
             ));
         }
 
-        let ack_timeout = reverse_ack_timeout(self.idle_timeout);
+        let ack_timeout = ReverseTiming::ack_timeout(self.idle_timeout);
         let ack_res = tokio::time::timeout(ack_timeout, async {
             stream.write_all(&[ACTIVATE_STREAM_ACK]).await?;
             stream.flush().await
@@ -352,7 +357,7 @@ impl ReverseClientWorkflow {
 
         let target = hdr.target.unwrap_or(default_target);
         let proto = hdr.protocol;
-        let local_channel = crate::platform::connect_target_channel(&target, proto)
+        let local_channel = crate::platform::PlatformNet::connect_target_channel(&target, proto)
             .await
             .map_err(|e| TaskError::StageFailed(e.to_string()))?;
 
@@ -481,13 +486,13 @@ impl ReverseClientRunner {
         let pool_workers = if self.external_shared_pool {
             0
         } else {
-            clamp_reverse_pool_size(self.config.pool_size).unwrap_or(0)
+            ReverseTiming::clamp_pool_size(self.config.pool_size).unwrap_or(0)
         };
         if pool_workers > 0 {
             let _ = coord.prewarm(pool_workers).await;
         }
 
-        let target_parsed = parse_target_addr(&self.config.target_addr)?;
+        let target_parsed = TargetAddr::parse(&self.config.target_addr)?;
         let dummy_target = TargetAddr::Domain(REVERSE_CONTROL_TARGET_HOST.to_string(), 0);
         let listen_targets = Self::build_listen_targets(&self.config.listen_addr, &dummy_target);
         let sig_config = SignalingConfig {
@@ -527,7 +532,7 @@ impl ReverseClientRunner {
             let reg_msg = ControlMessage::RegisterReverse {
                 listen_addr: self.config.listen_addr.clone(),
                 target_addr: self.config.target_addr.clone(),
-                pool_size: clamp_reverse_pool_size(self.config.pool_size),
+                pool_size: ReverseTiming::clamp_pool_size(self.config.pool_size),
                 protocol: self.config.protocol,
                 tunnel_id: self.config.tunnel_id.clone(),
             };
@@ -570,15 +575,13 @@ impl ReverseClientRunner {
             let loop_start = Instant::now();
             let generation =
                 active_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-            attachment
-                .set(
-                    generation,
-                    router.clone(),
-                    sig_rx.event_sink(),
-                    sig_config,
-                    ctrl_cancel.clone(),
-                )
-                .await;
+            attachment.set(
+                generation,
+                router.clone(),
+                sig_rx.event_sink(),
+                sig_config,
+                ctrl_cancel.clone(),
+            );
             let (replenish_tx, mut replenish_rx) = mpsc::unbounded_channel();
             let mut prewarm_backoff = POOL_BACKOFF_BASE;
 
@@ -664,7 +667,7 @@ impl ReverseClientRunner {
             }
 
             active_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            attachment.clear().await;
+            attachment.clear();
             ctrl_cancel.cancel();
 
             if shutdown_token.is_cancelled() {
@@ -740,7 +743,7 @@ impl ReverseClientRunner {
     }
 
     fn build_listen_targets(listen_addr: &str, fallback: &TargetAddr) -> Vec<TargetAddr> {
-        match parse_listen_addr(listen_addr) {
+        match ListenAddr::parse(listen_addr) {
             Ok(ListenAddr::DualStack(port)) => vec![
                 TargetAddr::Ip(std::net::SocketAddr::new(
                     std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),

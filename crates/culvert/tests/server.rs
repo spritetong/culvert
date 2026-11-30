@@ -168,7 +168,7 @@ async fn pure_v2_server_and_clients_ws_forward_and_reverse_e2e() {
         DEFAULT_RELAY_DRAIN_TIMEOUT,
     );
     let fwd_listen = format!("127.0.0.1:{fwd_port}");
-    let fwd_fe = frontend::bind(&MappingSpec::new(
+    let fwd_fe = frontend::FrontendRegistry::bind(&MappingSpec::new(
         L4Protocol::Tcp,
         &fwd_listen,
         &echo_target,

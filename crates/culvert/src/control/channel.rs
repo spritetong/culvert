@@ -24,7 +24,7 @@ pub use crate::control::router::SignalingRouter;
 use crate::common::CancelFutureExt;
 use crate::consts::{
     DEFAULT_DEDUPLICATION_WINDOW_CAPACITY, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_IDLE_TIMEOUT,
-    reverse_frame_timeout,
+    ReverseTiming,
 };
 use crate::control::stream::{ControlMessage, FramedControlStream};
 use crate::core::error::TunnelError;
@@ -418,7 +418,7 @@ impl SignalingChannel {
     {
         event_sink.active_actors.fetch_add(1, Ordering::SeqCst);
 
-        let frame_timeout = reverse_frame_timeout(config.idle_timeout);
+        let frame_timeout = ReverseTiming::frame_timeout(config.idle_timeout);
         let (cmd_tx, cmd_rx) = mpsc::channel::<OutboundCommand>(32);
 
         let handle = SignalingHandle {

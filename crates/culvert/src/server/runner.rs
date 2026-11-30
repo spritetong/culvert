@@ -252,8 +252,8 @@ impl ServerRunner {
         )?;
 
         if let Some(mode) = spec.chmod
-            && let Err(err) = crate::platform::set_socket_permissions(
-                &crate::platform::normalize_uds_path(&spec.bind_addr),
+            && let Err(err) = crate::platform::PlatformUdsListener::set_permissions(
+                &crate::io::addr::TargetAddr::normalize_uds_path(&spec.bind_addr),
                 mode,
             )
         {

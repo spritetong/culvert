@@ -9,14 +9,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::{Request, StatusCode};
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
 use tracing::debug;
 
-use super::{QuicSessionHandle, apply_quic_config, quic_endpoint_config};
+use super::{QuicSessionHandle, QuicTransportTuning};
 use crate::config::model::TunnelMode;
 use crate::consts::{
     ALPN_H3, ALPN_QUIC, AUTH_BEARER_PREFIX, DEFAULT_HANDSHAKE_TIMEOUT,
@@ -152,15 +152,20 @@ impl H3Connector {
             .stream_receive_window(quinn::VarInt::from_u32(DEFAULT_QUIC_STREAM_RECEIVE_WINDOW));
         transport_config.receive_window(quinn::VarInt::from_u32(DEFAULT_QUIC_RECEIVE_WINDOW));
         transport_config.send_window(DEFAULT_QUIC_SEND_WINDOW);
-        apply_quic_config(&mut transport_config, quic);
+        QuicTransportTuning::apply_config(&mut transport_config, quic);
         client_config.transport_config(Arc::new(transport_config));
 
-        let socket = crate::platform::create_dual_stack_udp_socket(0).map_err(TunnelError::Io)?;
+        let socket = crate::platform::PlatformNet::create_dual_stack_udp_socket(0)
+            .map_err(TunnelError::Io)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TunnelError::Io(std::io::Error::other("No quinn runtime available")))?;
-        let mut quinn_endpoint =
-            quinn::Endpoint::new(quic_endpoint_config(quic)?, None, socket, runtime)
-                .map_err(TunnelError::Io)?;
+        let mut quinn_endpoint = quinn::Endpoint::new(
+            QuicTransportTuning::endpoint_config(quic)?,
+            None,
+            socket,
+            runtime,
+        )
+        .map_err(TunnelError::Io)?;
         quinn_endpoint.set_default_client_config(client_config);
 
         Ok(Self {
@@ -268,7 +273,7 @@ impl H3Connector {
         }
 
         let old_port = self.quinn_endpoint.local_addr().ok().map(|a| a.port());
-        match crate::platform::create_dual_stack_udp_socket(0) {
+        match crate::platform::PlatformNet::create_dual_stack_udp_socket(0) {
             Ok(socket) => match self.quinn_endpoint.rebind(socket) {
                 Ok(()) => {
                     let new_port = self.quinn_endpoint.local_addr().ok().map(|a| a.port());
@@ -683,10 +688,10 @@ impl H3Connector {
 
         // Format: 4 bytes auth_len + auth_token + 4 bytes meta_len + meta
         let auth_bytes = self.auth_token.as_bytes();
-        let mut header = Vec::new();
-        header.extend_from_slice(&(auth_bytes.len() as u32).to_be_bytes());
+        let mut header = BytesMut::with_capacity(8 + auth_bytes.len() + handshake_bytes.len());
+        header.put_u32(auth_bytes.len() as u32);
         header.extend_from_slice(auth_bytes);
-        header.extend_from_slice(&(handshake_bytes.len() as u32).to_be_bytes());
+        header.put_u32(handshake_bytes.len() as u32);
         header.extend_from_slice(&handshake_bytes);
 
         let write_res = tokio::time::timeout(

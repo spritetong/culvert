@@ -516,16 +516,13 @@ async fn reverse_old_generation_cannot_promote_new_signaling_attachment() {
     );
     // Active generation is already 2 and router is attached to generation 2.
     let active_generation = Arc::new(AtomicU64::new(2));
-    workflow
-        .attachment()
-        .set(
-            2,
-            router.clone(),
-            sig_rx.event_sink(),
-            sig_cfg,
-            router_cancel.clone(),
-        )
-        .await;
+    workflow.attachment().set(
+        2,
+        router.clone(),
+        sig_rx.event_sink(),
+        sig_cfg,
+        router_cancel.clone(),
+    );
 
     let (replenish_tx, mut replenish_rx) = mpsc::unbounded_channel();
     let (coord, coord_join) = Coordinator::start(

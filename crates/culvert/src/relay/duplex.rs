@@ -9,9 +9,7 @@ use crate::consts::RELAY_BUFFER_SIZE;
 use crate::core::error::TaskError;
 use crate::core::stage::{ActiveStage, ClosingStage};
 use crate::core::state::CloseReason;
-use crate::io::stream::{
-    HeartbeatStatus, StreamCaps, TunnelStream, activity_now_ms, heartbeat_timing,
-};
+use crate::io::stream::{HeartbeatStatus, StreamActivity, StreamCaps, TunnelStream};
 use crate::relay::direction::TransferDirection;
 use std::future::Future;
 use std::pin::Pin;
@@ -103,14 +101,14 @@ impl DuplexRelay {
     }
 
     fn check_heartbeats(&mut self, cx: &mut Context<'_>) -> Result<(), TaskError> {
-        let now_ms = activity_now_ms();
-        let (probe_a, _) = heartbeat_timing(
+        let now_ms = StreamActivity::now_ms();
+        let (probe_a, _) = StreamActivity::heartbeat_timing(
             self.stream_a.last_activity_ms(),
             now_ms,
             self.heartbeat_interval,
             self.idle_timeout,
         );
-        let (probe_b, _) = heartbeat_timing(
+        let (probe_b, _) = StreamActivity::heartbeat_timing(
             self.stream_b.last_activity_ms(),
             now_ms,
             self.heartbeat_interval,
@@ -149,13 +147,13 @@ impl DuplexRelay {
             ));
         }
 
-        let (_, expired_a) = heartbeat_timing(
+        let (_, expired_a) = StreamActivity::heartbeat_timing(
             self.stream_a.last_activity_ms(),
             now_ms,
             self.heartbeat_interval,
             self.idle_timeout,
         );
-        let (_, expired_b) = heartbeat_timing(
+        let (_, expired_b) = StreamActivity::heartbeat_timing(
             self.stream_b.last_activity_ms(),
             now_ms,
             self.heartbeat_interval,
@@ -298,7 +296,7 @@ impl ClosingStage for RelayClosing {
         let relay = self.relay.take();
         let reason = self.reason;
 
-        super::run_closing(
+        super::RelayDrain::run(
             relay,
             reason,
             DuplexRelay::poll_drain_step,

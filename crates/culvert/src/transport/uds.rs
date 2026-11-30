@@ -29,7 +29,7 @@ use crate::dialer::endpoint::EndpointContext;
 use crate::dialer::tls::TlsConfigBuilder;
 use crate::io::addr::L4Protocol;
 use crate::io::channel::IoChannel;
-use crate::platform::{PlatformUdsListener, connect_uds, normalize_uds_path};
+use crate::platform::PlatformUdsListener;
 use crate::transport::ws::model::WsHandshakeHeaders;
 use crate::transport::ws::stream::WsTunnelStream;
 use crate::transport::{
@@ -130,7 +130,7 @@ impl TransportDriver for UdsTransportDriver {
             None
         };
 
-        let clean_path = normalize_uds_path(socket_path);
+        let clean_path = TargetAddr::normalize_uds_path(socket_path);
         let listener = UdsListener::bind_with_cancel(
             clean_path.to_string_lossy(),
             auth_token,
@@ -145,9 +145,10 @@ impl TransportDriver for UdsTransportDriver {
         if let Some(q_idx) = socket_path.find('?') {
             for param in socket_path[q_idx + 1..].split('&') {
                 if let Some(val) = param.strip_prefix("chmod=")
-                    && let Some(mode) = crate::config::model::parse_socket_mode(val)
+                    && let Some(mode) = crate::config::model::SocketMode::parse(val)
                 {
-                    let _ = crate::platform::set_socket_permissions(&clean_path, mode);
+                    let _ =
+                        crate::platform::PlatformUdsListener::set_permissions(&clean_path, mode);
                 }
             }
         }
@@ -202,7 +203,7 @@ impl UdsListener {
         cancel: CancellationToken,
     ) -> Result<Self, TunnelError> {
         let socket_path_str = socket_path.into();
-        let path = normalize_uds_path(&socket_path_str);
+        let path = TargetAddr::normalize_uds_path(&socket_path_str);
         let mut listener = PlatformUdsListener::bind(&path).map_err(TunnelError::Io)?;
 
         let (tx, rx) = mpsc::channel(ACCEPTED_STREAM_QUEUE_SIZE);
@@ -300,7 +301,7 @@ impl UdsListener {
                                         .auth_token
                                         .as_deref()
                                         .map(|t| {
-                                            crate::common::constant_time_token_eq(
+                                            crate::common::AuthToken::constant_time_eq(
                                                 t.as_bytes(),
                                                 expected.as_bytes(),
                                             )
@@ -490,8 +491,10 @@ impl UdsConnector {
         protocol: L4Protocol,
         tunnel_id: Option<&str>,
     ) -> Result<Box<dyn TunnelStream>, TunnelError> {
-        let socket_path = normalize_uds_path(&self.endpoint.endpoint.path);
-        let raw_stream = connect_uds(&socket_path).await.map_err(TunnelError::Io)?;
+        let socket_path = TargetAddr::normalize_uds_path(&self.endpoint.endpoint.path);
+        let raw_stream = PlatformUdsListener::connect(&socket_path)
+            .await
+            .map_err(TunnelError::Io)?;
 
         let stream: Box<dyn TunnelStream> = if let Some(ref connector) = self.tls_connector {
             let sni = self
@@ -672,7 +675,7 @@ mod tests {
             UdsListener::new(&sock_str, Some("test_token"), None::<String>, None).unwrap();
 
         let srv_task = tokio::spawn(async move {
-            let (stream, meta) = crate::backend::accept_one(&mut listener).await.unwrap();
+            let (stream, meta) = listener.accept_one().await.unwrap();
             assert_eq!(meta.mode, TunnelMode::Forward);
             stream
         });

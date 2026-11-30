@@ -18,7 +18,7 @@ use tokio_util::sync::PollSender;
 use tracing::debug;
 
 use crate::consts::{DEFAULT_H3_FINISH_STREAM_TIMEOUT, H3_STREAM_CHUNK_QUEUE_SIZE};
-use crate::core::stream::{HeartbeatStatus, StreamCaps, TunnelStream, activity_now_ms};
+use crate::core::stream::{HeartbeatStatus, StreamActivity, StreamCaps, TunnelStream};
 
 use super::QuicSessionHandle;
 
@@ -41,7 +41,7 @@ impl QuinnTunnelStream {
             session: None,
             shutdown_done: false,
             read_buf: None,
-            last_activity_ms: AtomicU64::new(activity_now_ms()),
+            last_activity_ms: AtomicU64::new(StreamActivity::now_ms()),
         }
     }
 
@@ -54,7 +54,7 @@ impl QuinnTunnelStream {
     #[inline]
     fn touch_activity(&self) {
         self.last_activity_ms
-            .store(activity_now_ms(), Ordering::Relaxed);
+            .store(StreamActivity::now_ms(), Ordering::Relaxed);
     }
 }
 
@@ -279,24 +279,6 @@ enum OutboundItem {
     Flush(oneshot::Sender<io::Result<()>>),
 }
 
-fn check_session_health(session: Option<&QuicSessionHandle>) -> io::Result<()> {
-    if let Some(session) = session {
-        if !session.is_alive() {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "Underlying QUIC connection closed",
-            ));
-        }
-        if !session.check_liveness() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Underlying QUIC connection unresponsive",
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Bidirectional stream adapter for HTTP/3 request streams (`h3::client` or `h3::server`).
 pub struct H3TunnelStream {
     tx_outbound: Option<PollSender<OutboundItem>>,
@@ -314,6 +296,24 @@ pub struct H3TunnelStream {
 }
 
 impl H3TunnelStream {
+    fn check_session_health(session: Option<&QuicSessionHandle>) -> io::Result<()> {
+        if let Some(session) = session {
+            if !session.is_alive() {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "Underlying QUIC connection closed",
+                ));
+            }
+            if !session.check_liveness() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Underlying QUIC connection unresponsive",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Constructs an `H3TunnelStream` from a client-side HTTP/3 request stream.
     pub fn from_client(
         stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
@@ -339,7 +339,7 @@ impl H3TunnelStream {
     #[inline]
     fn touch_activity(&self) {
         self.last_activity_ms
-            .store(activity_now_ms(), Ordering::Relaxed);
+            .store(StreamActivity::now_ms(), Ordering::Relaxed);
     }
 
     fn take_outbound_close_error(&mut self) -> io::Error {
@@ -357,7 +357,7 @@ impl H3TunnelStream {
     }
 
     fn poll_outbound_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Err(e) = check_session_health(self.session.as_ref()) {
+        if let Err(e) = Self::check_session_health(self.session.as_ref()) {
             return Poll::Ready(Err(e));
         }
         let Some(tx) = self.tx_outbound.as_mut() else {
@@ -387,7 +387,7 @@ impl H3TunnelStream {
         }
 
         if len == 0 {
-            if let Err(e) = check_session_health(self.session.as_ref()) {
+            if let Err(e) = Self::check_session_health(self.session.as_ref()) {
                 return Poll::Ready(Err(e));
             }
             if self.tx_outbound.is_none() {
@@ -534,7 +534,7 @@ impl H3TunnelStream {
             session: None,
             shutdown_done: false,
             fin_sent: false,
-            last_activity_ms: AtomicU64::new(activity_now_ms()),
+            last_activity_ms: AtomicU64::new(StreamActivity::now_ms()),
             outbound_task: Some(outbound_task),
             inbound_task: Some(inbound_task),
         }

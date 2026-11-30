@@ -11,13 +11,9 @@ pub mod channel;
 pub mod error;
 pub mod stream;
 
-pub use addr::{
-    L4Protocol, ListenAddr, MappingSpec, PeerAddr, TargetAddr, canonical_reverse_key,
-    parse_listen_addr, parse_target_addr,
-};
+pub use addr::{L4Protocol, ListenAddr, MappingSpec, PeerAddr, TargetAddr};
 pub use channel::{ChannelKind, Datagram, DatagramIo, FlowKey, IoChannel};
 pub use error::TunnelError;
 pub use stream::{
-    BoxFuture, BufferedTlsStream, HeartbeatStatus, StreamCaps, TunnelStream, activity_now_ms,
-    heartbeat_timing,
+    BoxFuture, BufferedTlsStream, HeartbeatStatus, StreamActivity, StreamCaps, TunnelStream,
 };

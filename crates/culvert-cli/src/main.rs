@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    if let Err(e) = runtime.block_on(culvert::run_daemon(app_config)) {
+    if let Err(e) = runtime.block_on(culvert::Culvert::run_daemon(app_config)) {
         error!("Culvert daemon terminated with error: {}", e);
         std::process::exit(1);
     }

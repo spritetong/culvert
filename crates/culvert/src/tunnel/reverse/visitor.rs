@@ -6,13 +6,13 @@
 //! `0xAC` ACK verification and seamless fallback to control-channel signaling.
 //! All comments and docstrings must be in English.
 
-use crate::consts::reverse_ack_timeout;
+use crate::consts::ReverseTiming;
 use crate::core::error::TaskError;
 use crate::core::stage::{ConnectingContext, TaskWorkflow};
 use crate::core::stream::{BoxFuture, TunnelStream};
 use crate::io::addr::{L4Protocol, PeerAddr, TargetAddr};
 use crate::io::channel::IoChannel;
-use crate::pool::activation::activate_and_verify_stream;
+use crate::pool::activation::ActivationHeader;
 use crate::relay::{ChannelRelay, RelayCounters};
 use std::future::Future;
 use std::sync::Arc;
@@ -115,7 +115,7 @@ impl ReverseVisitorWorkflow {
         if let Some(timeout) = self.ack_timeout_override {
             return timeout;
         }
-        reverse_ack_timeout(self.idle_timeout)
+        ReverseTiming::ack_timeout(self.idle_timeout)
     }
 
     /// Attaches shared atomic counters for telemetry and tests.
@@ -135,7 +135,7 @@ impl ReverseVisitorWorkflow {
         // 1. Fast Path (0-RTT Idle stream handed off on Idle -> Connecting + 0xAC verification)
         if let Some(mut transport) = ctx.take_transport() {
             let ack_timeout = self.effective_ack_timeout();
-            match activate_and_verify_stream(
+            match ActivationHeader::activate_and_verify_stream(
                 &mut *transport.stream,
                 Some(target),
                 protocol,
