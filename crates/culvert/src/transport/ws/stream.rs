@@ -1272,14 +1272,8 @@ mod tests {
         use crate::relay::{DuplexRelay, RelayCounters};
 
         let counters = std::sync::Arc::new(RelayCounters::new());
-        let mut relay = DuplexRelay::new(
-            a,
-            b,
-            heartbeat_interval,
-            idle_timeout,
-            std::time::Duration::from_millis(200),
-        )
-        .with_counters(std::sync::Arc::clone(&counters));
+        let mut relay = DuplexRelay::new(a, b, heartbeat_interval, idle_timeout)
+            .with_counters(std::sync::Arc::clone(&counters));
 
         let mut reason = CloseReason::StageError;
         let res = tokio::select! {
@@ -1296,7 +1290,7 @@ mod tests {
             }
         };
         let mut closing = relay.into_closing(reason);
-        let close_res = closing.run().await;
+        let close_res = closing.run(std::time::Duration::from_millis(200)).await;
         res?;
         close_res?;
         Ok(counters.snapshot())

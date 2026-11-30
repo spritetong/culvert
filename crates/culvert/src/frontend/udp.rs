@@ -529,7 +529,6 @@ mod tests {
                     IoChannel::from_stream(stream_tunnel),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
-                    Duration::from_millis(100),
                     None,
                 );
                 tokio::select! {

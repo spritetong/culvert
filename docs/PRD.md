@@ -346,8 +346,10 @@ behavior is configurable, the configuration key is given.
   until the opposite direction finishes; treating local FIN flags as dead
   truncates the remaining response tail.
 + **FR-6.4** On graceful drain, the `Closing` stage flushes in-flight bytes
-  within a bounded `drain_timeout` and propagates genuine I/O errors instead of
-  reporting them as a clean drain. Force stop drops resources immediately.
+  within a caller-enforced budget derived from `drain_timeout`; the caller logs
+  a DEBUG diagnostic if the implementation exceeds it, and genuine I/O errors
+  are still propagated instead of being reported as a clean drain. Force stop
+  drops resources immediately.
 + **FR-6.5** Datagrams over a byte stream use in-band framing
   `[u16 payload_len (big-endian) | payload]`, preserving exact packet boundaries
   and 0-byte datagrams up to `MAX_UDP_DATAGRAM_SIZE` (65,527 bytes). The relay

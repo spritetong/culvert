@@ -16,8 +16,13 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Internal stage module executed while a task's external state is `Closing`.
 pub trait ClosingStage: Send + 'static {
-    /// Performs bounded drain / shutdown cleanup before task termination.
-    fn run(&mut self) -> impl Future<Output = Result<(), TaskError>> + Send;
+    /// Performs drain / shutdown cleanup before task termination.
+    ///
+    /// `budget` is the caller-enforced maximum delay. Implementations must not
+    /// assume they own the deadline: the caller wraps this future in its own
+    /// timeout and reports any budget overrun. Implementations may use `budget`
+    /// to align nested timeouts, but must remain cancellation-safe when dropped.
+    fn run(&mut self, budget: Duration) -> impl Future<Output = Result<(), TaskError>> + Send;
 }
 
 /// Internal stage module executed while a task's external state is `Active`.

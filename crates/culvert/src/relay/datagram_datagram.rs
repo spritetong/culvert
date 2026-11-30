@@ -29,7 +29,6 @@ pub struct DatagramDatagramRelay {
     a_done: bool,
     b_done: bool,
     idle_timeout: Duration,
-    drain_timeout: Duration,
     tick_interval: Duration,
     last_activity: Instant,
     idle_timer: Pin<Box<Sleep>>,
@@ -43,7 +42,6 @@ impl DatagramDatagramRelay {
         b: Box<dyn DatagramIo>,
         heartbeat_interval: Duration,
         idle_timeout: Duration,
-        drain_timeout: Duration,
     ) -> Self {
         let tick_interval = heartbeat_interval
             .min(idle_timeout / 2)
@@ -58,7 +56,6 @@ impl DatagramDatagramRelay {
             a_done: false,
             b_done: false,
             idle_timeout,
-            drain_timeout,
             tick_interval,
             last_activity: Instant::now(),
             idle_timer: Box::pin(tokio::time::sleep(tick_interval)),
@@ -200,11 +197,9 @@ impl ActiveStage for DatagramDatagramRelay {
 
     fn into_closing(self, reason: CloseReason) -> Self::Closing {
         self.sync_counters();
-        let drain_timeout = self.drain_timeout;
         DatagramDatagramClosing {
             relay: Some(self),
             reason,
-            drain_timeout,
         }
     }
 }
@@ -213,19 +208,16 @@ impl ActiveStage for DatagramDatagramRelay {
 pub struct DatagramDatagramClosing {
     relay: Option<DatagramDatagramRelay>,
     reason: CloseReason,
-    drain_timeout: Duration,
 }
 
 impl ClosingStage for DatagramDatagramClosing {
-    fn run(&mut self) -> impl Future<Output = Result<(), TaskError>> + Send {
+    fn run(&mut self, _budget: Duration) -> impl Future<Output = Result<(), TaskError>> + Send {
         let relay = self.relay.take();
         let reason = self.reason;
-        let drain_timeout = self.drain_timeout;
 
-        super::run_bounded_closing(
+        super::run_closing(
             relay,
             reason,
-            drain_timeout,
             |r, cx| r.poll_step_inner(cx, true),
             DatagramDatagramRelay::sync_counters,
         )

@@ -614,7 +614,6 @@ async fn test_udp_extreme_datagram_sizes_under_backpressure() {
                 IoChannel::from_stream(throttled_a),
                 Duration::from_secs(5),
                 Duration::from_secs(15),
-                Duration::from_millis(200),
                 Some(Arc::clone(&counters)),
             );
             poll_fn(|cx| relay.poll_drive(cx)).await?;
@@ -736,7 +735,6 @@ async fn test_udp_extreme_datagram_sizes_under_backpressure() {
                 IoChannel::from_datagram(b_io),
                 Duration::from_secs(5),
                 Duration::from_secs(10),
-                Duration::from_millis(200),
                 None,
             );
             poll_fn(|cx| relay.poll_drive(cx)).await

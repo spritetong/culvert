@@ -16,7 +16,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -251,17 +251,22 @@ enum MockInput {
     ForeverPending {
         on_active: Option<Arc<Notify>>,
     },
+    PendingClosing {
+        on_active: Option<Arc<Notify>>,
+    },
     PanicInConnect,
 }
 
 struct MockActive {
     forever_pending: bool,
+    pending_close: bool,
     on_active: Option<Arc<Notify>>,
     closed_jobs: Arc<AtomicUsize>,
 }
 
 struct MockClosing {
     _reason: CloseReason,
+    pending: bool,
     closed_jobs: Arc<AtomicUsize>,
 }
 
@@ -289,12 +294,20 @@ impl TaskWorkflow for MockWorkflow {
                     }
                     Ok(MockActive {
                         forever_pending: false,
+                        pending_close: false,
                         on_active: None,
                         closed_jobs,
                     })
                 }
                 MockInput::ForeverPending { on_active } => Ok(MockActive {
                     forever_pending: true,
+                    pending_close: false,
+                    on_active,
+                    closed_jobs,
+                }),
+                MockInput::PendingClosing { on_active } => Ok(MockActive {
+                    forever_pending: true,
+                    pending_close: true,
                     on_active,
                     closed_jobs,
                 }),
@@ -321,15 +334,20 @@ impl ActiveStage for MockActive {
     fn into_closing(self, reason: CloseReason) -> Self::Closing {
         MockClosing {
             _reason: reason,
+            pending: self.pending_close,
             closed_jobs: self.closed_jobs,
         }
     }
 }
 
 impl ClosingStage for MockClosing {
-    fn run(&mut self) -> impl Future<Output = Result<(), TaskError>> + Send {
+    fn run(&mut self, _budget: Duration) -> impl Future<Output = Result<(), TaskError>> + Send {
         let closed_jobs = Arc::clone(&self.closed_jobs);
+        let pending = self.pending;
         async move {
+            if pending {
+                std::future::pending::<()>().await;
+            }
             closed_jobs.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
@@ -728,6 +746,7 @@ impl TaskWorkflow for TransportCheckingWorkflow {
             Ok(MockActive {
                 closed_jobs: Arc::new(AtomicUsize::new(0)),
                 forever_pending: false,
+                pending_close: false,
                 on_active: None,
             })
         }
@@ -1114,4 +1133,43 @@ fn cancelled_state_waiter_does_not_consume_capacity_or_create_false_cycle() {
     assert_eq!(rx_ca.try_recv().unwrap(), WaitResult::Reached);
     assert_eq!(rx_ba.try_recv().unwrap(), WaitResult::Reached);
     assert_eq!(engine.pending_state_waiter_count(), 0);
+}
+
+/// A `ClosingStage` that never completes must still be cut off by the caller's
+/// budget; the job outcome stays `GracefullyDrained` because the overrun is a
+/// diagnostics event, not an I/O failure.
+#[tokio::test]
+async fn closing_stage_overrun_is_bounded_without_failing_job() {
+    let closed_jobs = Arc::new(AtomicUsize::new(0));
+    let (handle, join) = Coordinator::start(
+        MockWorkflow {
+            closed_jobs: Arc::clone(&closed_jobs),
+        },
+        Duration::from_millis(200),
+        CancellationToken::new(),
+    );
+    let on_active = Arc::new(Notify::new());
+    handle
+        .assign(MockInput::PendingClosing {
+            on_active: Some(Arc::clone(&on_active)),
+        })
+        .await
+        .unwrap();
+    on_active.notified().await;
+
+    handle.graceful_stop().await.unwrap();
+    let started = Instant::now();
+    let summary = tokio::time::timeout(Duration::from_secs(1), join)
+        .await
+        .expect("pending ClosingStage must be cut off by its budget")
+        .unwrap();
+
+    // 200ms drain_timeout -> 150ms task budget (50ms Coordinator margin).
+    assert!(started.elapsed() >= Duration::from_millis(140));
+    assert_eq!(closed_jobs.load(Ordering::Acquire), 0);
+    assert_eq!(summary.completed_jobs.len(), 1);
+    assert_eq!(
+        summary.completed_jobs[0].outcome,
+        TaskOutcome::GracefullyDrained
+    );
 }

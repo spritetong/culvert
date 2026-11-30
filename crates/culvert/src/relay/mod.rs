@@ -19,15 +19,14 @@ pub use datagram_stream::{DatagramStreamClosing, DatagramStreamRelay};
 pub use direction::TransferDirection;
 pub use duplex::{DuplexRelay, RelayClosing, RelayCounters};
 
-/// Drives bounded graceful-drain cleanup for a relay `ClosingStage`.
+/// Drives graceful-drain cleanup for a relay `ClosingStage`.
 ///
-/// Reaches completion on clean drain or when `drain_timeout` expires, while
-/// propagating genuine underlying I/O errors so failed drains are not masked as
-/// `TaskOutcome::GracefullyDrained`.
-pub(super) async fn run_bounded_closing<R>(
+/// The caller owns the deadline: `IoTask` wraps `ClosingStage::run` in its own
+/// timeout, so this helper only polls the drain state machine and propagates
+/// genuine underlying I/O errors. It must never add a second, longer deadline.
+pub(super) async fn run_closing<R>(
     mut relay: Option<R>,
     reason: crate::core::state::CloseReason,
-    drain_timeout: std::time::Duration,
     mut poll_drain: impl FnMut(
         &mut R,
         &mut std::task::Context<'_>,
@@ -37,16 +36,10 @@ pub(super) async fn run_bounded_closing<R>(
     if matches!(reason, crate::core::state::CloseReason::GracefulDrain)
         && let Some(ref mut r) = relay
     {
-        let drain_res =
-            tokio::time::timeout(drain_timeout, std::future::poll_fn(|cx| poll_drain(r, cx))).await;
-        sync_counters(r);
-        match drain_res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err),
-            Err(_) => {
-                // Drain deadline reached; continue bounded cleanup.
-            }
-        }
+        // Sync counters on drop as well so bytes flushed during drain are not
+        // lost if the caller cancels this future on Closing budget overrun.
+        let mut guard = scopeguard::guard(r, |r: &mut R| sync_counters(r));
+        std::future::poll_fn(|cx| poll_drain(&mut **guard, cx)).await?;
     }
     drop(relay);
     Ok(())

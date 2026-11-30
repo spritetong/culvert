@@ -100,14 +100,8 @@ async fn relay(
     cancel: CancellationToken,
 ) -> Result<(u64, u64), TaskError> {
     let counters = Arc::new(RelayCounters::new());
-    let mut relay = DuplexRelay::new(
-        a,
-        b,
-        DEFAULT_HEARTBEAT_INTERVAL,
-        DEFAULT_IDLE_TIMEOUT,
-        DEFAULT_RELAY_DRAIN_TIMEOUT,
-    )
-    .with_counters(Arc::clone(&counters));
+    let mut relay = DuplexRelay::new(a, b, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_IDLE_TIMEOUT)
+        .with_counters(Arc::clone(&counters));
 
     let mut reason = CloseReason::StageError;
     let res = tokio::select! {
@@ -124,7 +118,7 @@ async fn relay(
         }
     };
     let mut closing = relay.into_closing(reason);
-    let close_res = closing.run().await;
+    let close_res = closing.run(DEFAULT_RELAY_DRAIN_TIMEOUT).await;
     res?;
     close_res?;
     Ok(counters.snapshot())

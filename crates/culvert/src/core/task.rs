@@ -100,6 +100,7 @@ pub struct IoTask<W: TaskWorkflow> {
     micro_tx: mpsc::UnboundedSender<Microtask>,
     directive_rx: mpsc::UnboundedReceiver<TaskDirective<W::Input>>,
     cancel: CancellationToken,
+    closing_budget: Duration,
     initial_phase: Option<TaskPhase<W>>,
 }
 
@@ -112,6 +113,7 @@ impl<W: TaskWorkflow> IoTask<W> {
         micro_tx: mpsc::UnboundedSender<Microtask>,
         directive_rx: mpsc::UnboundedReceiver<TaskDirective<W::Input>>,
         cancel: CancellationToken,
+        closing_budget: Duration,
     ) -> Self {
         let initial_phase = match initial {
             InitialTaskPhase::Empty => TaskPhase::Empty,
@@ -137,6 +139,7 @@ impl<W: TaskWorkflow> IoTask<W> {
             micro_tx,
             directive_rx,
             cancel,
+            closing_budget,
             initial_phase: Some(initial_phase),
         }
     }
@@ -419,10 +422,24 @@ impl<W: TaskWorkflow> IoTask<W> {
                     mut outcome,
                     shutdown_after_close,
                 } => {
-                    if let Err(err) = stage.run().await
-                        && !matches!(outcome, TaskOutcome::Failed(_))
-                    {
-                        outcome = TaskOutcome::Failed(err);
+                    let budget = self.closing_budget;
+                    let started = Instant::now();
+                    match tokio::time::timeout(budget, stage.run(budget)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) if !matches!(outcome, TaskOutcome::Failed(_)) => {
+                            outcome = TaskOutcome::Failed(err);
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => {
+                            tracing::debug!(
+                                task_id = %self.id,
+                                job_id = %job_id,
+                                budget_ms = budget.as_millis(),
+                                elapsed_ms = started.elapsed().as_millis(),
+                                stage = std::any::type_name::<<W::Active as ActiveStage>::Closing>(),
+                                "ClosingStage exceeded max delay"
+                            );
+                        }
                     }
                     drop(stage);
                     self.recycle_or_exit(job_id, outcome, shutdown_after_close)

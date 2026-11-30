@@ -1024,7 +1024,6 @@ mod tests {
             Box::new(peer_stream),
             Duration::from_millis(20),
             Duration::from_millis(80),
-            Duration::from_millis(100),
         );
         let res = tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| relay.poll_drive(cx)))
             .await
@@ -1081,7 +1080,6 @@ mod tests {
             Box::new(peer_stream),
             Duration::from_millis(20),
             Duration::from_millis(80),
-            Duration::from_millis(100),
         );
         let res = tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| relay.poll_drive(cx)))
             .await

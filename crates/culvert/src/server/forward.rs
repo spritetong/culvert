@@ -32,24 +32,23 @@ pub struct ServerForwardWorkflow {
     heartbeat_interval: Duration,
     idle_timeout: Duration,
     udp_idle_timeout: Duration,
-    drain_timeout: Duration,
 }
 
 impl ServerForwardWorkflow {
-    /// Creates a new `ServerForwardWorkflow`.
+    /// Creates a new `ServerForwardWorkflow`. `drain_timeout` is owned by the
+    /// `Coordinator`; the parameter is retained for API stability.
     pub fn new(
         default_target: Option<String>,
         heartbeat_interval: Duration,
         idle_timeout: Duration,
         udp_idle_timeout: Duration,
-        drain_timeout: Duration,
+        _drain_timeout: Duration,
     ) -> Self {
         Self {
             default_target,
             heartbeat_interval,
             idle_timeout,
             udp_idle_timeout,
-            drain_timeout,
         }
     }
 
@@ -140,7 +139,6 @@ impl TaskWorkflow for ServerForwardWorkflow {
             target_channel,
             self.heartbeat_interval,
             relay_idle_timeout,
-            self.drain_timeout,
             None,
         ))
     }

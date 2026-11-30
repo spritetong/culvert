@@ -62,7 +62,6 @@ pub struct DuplexRelay {
     b_to_a: TransferDirection,
     heartbeat_interval: Duration,
     idle_timeout: Duration,
-    drain_timeout: Duration,
     tick_interval: Duration,
     heartbeat_timer: Pin<Box<Sleep>>,
     counters: Option<Arc<RelayCounters>>,
@@ -75,7 +74,6 @@ impl DuplexRelay {
         stream_b: Box<dyn TunnelStream>,
         heartbeat_interval: Duration,
         idle_timeout: Duration,
-        drain_timeout: Duration,
     ) -> Self {
         let caps_a = stream_a.caps();
         let caps_b = stream_b.caps();
@@ -92,7 +90,6 @@ impl DuplexRelay {
             b_to_a: TransferDirection::new(RELAY_BUFFER_SIZE),
             heartbeat_interval,
             idle_timeout,
-            drain_timeout,
             tick_interval,
             heartbeat_timer: Box::pin(tokio::time::sleep(tick_interval)),
             counters: None,
@@ -283,11 +280,9 @@ impl ActiveStage for DuplexRelay {
 
     fn into_closing(self, reason: CloseReason) -> Self::Closing {
         self.sync_counters();
-        let drain_timeout = self.drain_timeout;
         RelayClosing {
             relay: Some(self),
             reason,
-            drain_timeout,
         }
     }
 }
@@ -296,19 +291,16 @@ impl ActiveStage for DuplexRelay {
 pub struct RelayClosing {
     relay: Option<DuplexRelay>,
     reason: CloseReason,
-    drain_timeout: Duration,
 }
 
 impl ClosingStage for RelayClosing {
-    fn run(&mut self) -> impl Future<Output = Result<(), TaskError>> + Send {
+    fn run(&mut self, _budget: Duration) -> impl Future<Output = Result<(), TaskError>> + Send {
         let relay = self.relay.take();
         let reason = self.reason;
-        let drain_timeout = self.drain_timeout;
 
-        super::run_bounded_closing(
+        super::run_closing(
             relay,
             reason,
-            drain_timeout,
             DuplexRelay::poll_drain_step,
             DuplexRelay::sync_counters,
         )

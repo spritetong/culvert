@@ -66,24 +66,23 @@ pub struct ReverseVisitorWorkflow {
     signaler: Option<Arc<dyn ReverseSignaler>>,
     heartbeat_interval: Duration,
     idle_timeout: Duration,
-    drain_timeout: Duration,
     counters: Option<Arc<RelayCounters>>,
     ack_timeout_override: Option<Duration>,
 }
 
 impl ReverseVisitorWorkflow {
     /// Creates a `ReverseVisitorWorkflow` backed by a default fallback `ReverseSignaler`.
+    /// `drain_timeout` is owned by the `Coordinator`; the parameter is retained for API stability.
     pub fn new(
         signaler: Arc<dyn ReverseSignaler>,
         heartbeat_interval: Duration,
         idle_timeout: Duration,
-        drain_timeout: Duration,
+        _drain_timeout: Duration,
     ) -> Self {
         Self {
             signaler: Some(signaler),
             heartbeat_interval,
             idle_timeout,
-            drain_timeout,
             counters: None,
             ack_timeout_override: None,
         }
@@ -94,13 +93,12 @@ impl ReverseVisitorWorkflow {
     pub fn shared(
         heartbeat_interval: Duration,
         idle_timeout: Duration,
-        drain_timeout: Duration,
+        _drain_timeout: Duration,
     ) -> Self {
         Self {
             signaler: None,
             heartbeat_interval,
             idle_timeout,
-            drain_timeout,
             counters: None,
             ack_timeout_override: None,
         }
@@ -196,7 +194,6 @@ impl TaskWorkflow for ReverseVisitorWorkflow {
                 backend,
                 this.heartbeat_interval,
                 relay_idle,
-                this.drain_timeout,
                 this.counters,
             ))
         }

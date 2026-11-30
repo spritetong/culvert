@@ -112,6 +112,12 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// FIN / close frames and buffered bytes flush properly before hard abort.
 pub const DEFAULT_RELAY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Scheduling margin reserved between a task's `Closing` budget and the
+/// Coordinator's force-stop deadline. The task must finish draining before the
+/// Coordinator cancels it, otherwise the outer `select!` drops `run_loop()`
+/// mid-`Closing` and the drain never completes.
+pub const CLOSING_DEADLINE_MARGIN: Duration = Duration::from_millis(50);
+
 /// Timeout for finishing an HTTP/3 send stream upon shutdown.
 pub const DEFAULT_H3_FINISH_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 

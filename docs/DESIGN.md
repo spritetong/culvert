@@ -594,7 +594,10 @@ not one generic `Cancelled`:
 4. **Graceful stop**: stop accepting new work; `Connecting` tasks are cancelled;
    `Active` tasks stop reading new data and flush buffered bytes within a
    bounded `drain_timeout`, completing half-close so a QUIC `SendStream` is not
-   dropped without `poll_shutdown`.
+   dropped without `poll_shutdown`. Each task's `Closing` budget is
+   `drain_timeout - CLOSING_DEADLINE_MARGIN`, so the task finishes before the
+   Coordinator's force-stop deadline cancels it. If the Coordinator deadline
+   still expires, it logs a WARN and force-stops the remaining tasks.
 5. **Force stop**: exit immediately, drop channels, and await no internal
    timeout or unfinished flush.
 
@@ -753,9 +756,11 @@ to 16 datagrams with 64 pending entries. Incomplete frames at EOF are an error.
 The hot paths are hand-written `poll_fn` state machines inside `ActiveStage`;
 replacing them with `tokio::select!` is not permitted because of measured
 performance impact. Each `Active` task owns its stages directly and preserves
-ownership across cancellation and drain. `ClosingStage::run` is bounded by
-`drain_timeout` and propagates genuine I/O errors instead of masking them as a
-clean drain.
+ownership across cancellation and drain. `ClosingStage::run` receives a budget
+derived from `drain_timeout`; `IoTask` enforces it with its own timeout and
+emits a DEBUG diagnostic on overrun instead of trusting the generic
+implementation. Implementations propagate genuine I/O errors instead of masking
+them as a clean drain.
 
 ---
 
@@ -794,6 +799,7 @@ effective configuration values.
 | `DEFAULT_RETRY_DELAY` | 3 s |
 | `DEFAULT_SESSION_PAIR_TIMEOUT` | 15 s |
 | `DEFAULT_RELAY_DRAIN_TIMEOUT` | 500 ms |
+| `CLOSING_DEADLINE_MARGIN` | 50 ms (task Closing budget = drain timeout - margin) |
 | `DEFAULT_GRACE_PERIOD` | 5 s (shared absolute deadline) |
 | `DEFAULT_SHUTDOWN_HARD_DEADLINE` | 10 s |
 | `POOL_ACQUIRE_TIMEOUT` | 15 s |

@@ -172,18 +172,18 @@ pub struct ReverseClientWorkflow {
     heartbeat_interval: Duration,
     idle_timeout: Duration,
     relay_idle_timeout: Duration,
-    drain_timeout: Duration,
     counters: Option<Arc<RelayCounters>>,
 }
 
 impl ReverseClientWorkflow {
-    /// Creates a `ReverseClientWorkflow`.
+    /// Creates a `ReverseClientWorkflow`. `drain_timeout` is owned by the
+    /// `Coordinator`; the parameter is retained for API stability.
     pub fn new(
         connector: Arc<dyn TransportConnector>,
         heartbeat_interval: Duration,
         idle_timeout: Duration,
         relay_idle_timeout: Duration,
-        drain_timeout: Duration,
+        _drain_timeout: Duration,
     ) -> Self {
         Self {
             connector,
@@ -191,7 +191,6 @@ impl ReverseClientWorkflow {
             heartbeat_interval,
             idle_timeout,
             relay_idle_timeout,
-            drain_timeout,
             counters: None,
         }
     }
@@ -251,7 +250,6 @@ impl ReverseClientWorkflow {
             remote_channel,
             self.heartbeat_interval,
             self.relay_idle_timeout,
-            self.drain_timeout,
             self.counters.clone(),
         ))
     }
@@ -363,7 +361,6 @@ impl ReverseClientWorkflow {
             IoChannel::from_boxed_stream(stream),
             self.heartbeat_interval,
             self.relay_idle_timeout,
-            self.drain_timeout,
             self.counters.clone(),
         ))
     }

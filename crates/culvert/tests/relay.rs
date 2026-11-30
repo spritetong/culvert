@@ -33,7 +33,6 @@ struct RelayInput {
     a: Box<dyn TunnelStream>,
     b: Box<dyn TunnelStream>,
     idle_timeout: Duration,
-    drain_timeout: Duration,
     counters: Arc<RelayCounters>,
     on_active: Option<Arc<Notify>>,
 }
@@ -55,7 +54,6 @@ impl TaskWorkflow for RelayWorkflow {
             input.b,
             DEFAULT_HEARTBEAT_INTERVAL,
             input.idle_timeout,
-            input.drain_timeout,
         )
         .with_counters(input.counters))
     }
@@ -123,7 +121,6 @@ async fn duplex_relay_transfers_half_closes_and_recycles() {
             a: Box::new(a),
             b: Box::new(b),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
-            drain_timeout: DEFAULT_RELAY_DRAIN_TIMEOUT,
             counters: Arc::clone(&counters),
             on_active: None,
         })
@@ -183,7 +180,6 @@ async fn duplex_relay_force_stop_exits_immediately_while_idle_forever() {
             a: Box::new(a),
             b: Box::new(b),
             idle_timeout: Duration::from_secs(30),
-            drain_timeout: Duration::from_secs(30),
             counters,
             on_active: Some(Arc::clone(&active_notify)),
         })
@@ -224,7 +220,6 @@ async fn duplex_relay_idle_timeout_reports_failure_and_recycles() {
             a: Box::new(stale_a),
             b: Box::new(b),
             idle_timeout: Duration::from_millis(50),
-            drain_timeout: DEFAULT_RELAY_DRAIN_TIMEOUT,
             counters,
             on_active: None,
         })
@@ -326,7 +321,6 @@ impl TaskWorkflow for ChannelRelayWorkflow {
             input.b,
             DEFAULT_HEARTBEAT_INTERVAL,
             DEFAULT_IDLE_TIMEOUT,
-            DEFAULT_RELAY_DRAIN_TIMEOUT,
             Some(input.counters),
         ))
     }
@@ -478,7 +472,6 @@ impl TaskWorkflow for SingleShotRelayWorkflow {
                 input.b,
                 Duration::from_millis(10),
                 idle_timeout,
-                DEFAULT_RELAY_DRAIN_TIMEOUT,
                 Some(counters),
             ))
         }
@@ -561,7 +554,6 @@ async fn datagram_stream_pending_flush_does_not_exit_on_idle_timeout() {
                 IoChannel::from_boxed_stream(Box::new(input.stream)),
                 Duration::from_millis(10),
                 Duration::from_millis(45),
-                DEFAULT_RELAY_DRAIN_TIMEOUT,
                 None,
             ))
         }
@@ -1204,14 +1196,14 @@ async fn relay_graceful_drain_reports_io_errors_and_honors_timeout() {
         ));
     }
 
-    // 3. DuplexRelay: forever Pending during drain exits bounded by Relay's drain_timeout.
+    // 3. DuplexRelay: forever Pending during drain exits bounded by the task Closing budget.
     {
         let (handle, join) = Coordinator::start(
             SingleShotRelayWorkflow {
                 idle_timeout: Duration::from_secs(5),
                 counters: Arc::new(RelayCounters::new()),
             },
-            Duration::from_secs(2),
+            DEFAULT_RELAY_DRAIN_TIMEOUT,
             CancellationToken::new(),
         );
         let (mut peer_a, stream_a) = duplex(1024);
@@ -1239,7 +1231,7 @@ async fn relay_graceful_drain_reports_io_errors_and_honors_timeout() {
         handle.graceful_stop().await.unwrap();
         let summary = tokio::time::timeout(Duration::from_millis(1500), join)
             .await
-            .expect("forever-pending drain must exit within relay drain_timeout (500ms)")
+            .expect("forever-pending drain must exit within the task Closing budget")
             .unwrap();
         assert_eq!(summary.completed_jobs.len(), 1);
         assert_eq!(
@@ -1255,7 +1247,7 @@ async fn relay_graceful_drain_reports_io_errors_and_honors_timeout() {
                 idle_timeout: Duration::from_secs(5),
                 counters: Arc::new(RelayCounters::new()),
             },
-            Duration::from_secs(2),
+            DEFAULT_RELAY_DRAIN_TIMEOUT,
             CancellationToken::new(),
         );
         let (dgram_tx, dgram_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1304,7 +1296,7 @@ async fn relay_graceful_drain_reports_io_errors_and_honors_timeout() {
             handle.graceful_stop().await.unwrap();
             let summary = tokio::time::timeout(Duration::from_millis(1500), join)
                 .await
-                .expect("datagram-stream pending drain must exit cleanly within 500ms")
+                .expect("datagram-stream pending drain must exit cleanly within the Closing budget")
                 .unwrap();
             assert_eq!(
                 summary.completed_jobs[0].outcome,
@@ -1320,7 +1312,7 @@ async fn relay_graceful_drain_reports_io_errors_and_honors_timeout() {
                 idle_timeout: Duration::from_secs(5),
                 counters: Arc::new(RelayCounters::new()),
             },
-            Duration::from_secs(2),
+            DEFAULT_RELAY_DRAIN_TIMEOUT,
             CancellationToken::new(),
         );
         let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1413,7 +1405,6 @@ async fn datagram_stream_graceful_drain_rejects_incomplete_rx_frame() {
                 input.b,
                 Duration::from_secs(5),
                 Duration::from_secs(10),
-                Duration::from_millis(200),
                 None,
             ))
         }

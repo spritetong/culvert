@@ -7,6 +7,7 @@
 //! and `CancellationToken` force-stop.
 //! All comments and docstrings must be in English.
 
+use crate::consts::CLOSING_DEADLINE_MARGIN;
 use crate::core::engine::{StateEngine, TransportDispatch};
 use crate::core::error::TaskError;
 use crate::core::error::TunnelError;
@@ -28,6 +29,14 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 const COORDINATOR_EVENT_QUEUE_CAPACITY: usize = 1024;
+
+/// Task-level `Closing` budget. It stays below the Coordinator's `drain_timeout`
+/// so a slow drain is reported by the task before the Coordinator force-cancels it.
+fn closing_budget(drain_timeout: Duration) -> Duration {
+    drain_timeout
+        .saturating_sub(CLOSING_DEADLINE_MARGIN)
+        .max(drain_timeout / 2)
+}
 
 /// Final report returned when an `IoTask` exits its `JoinSet` handle.
 struct TaskReport {
@@ -562,6 +571,11 @@ impl<W: TaskWorkflow> Coordinator<W> {
                 }
 
                 if self.drain_sleep.poll_unpin(cx).is_ready() {
+                    tracing::warn!(
+                        drain_timeout_ms = self.config.drain_timeout.as_millis(),
+                        remaining_tasks = self.join_set.len(),
+                        "Coordinator drain deadline expired; force-stopping remaining tasks"
+                    );
                     self.begin_force_stop();
                     self.cancel_token.cancel();
                     return Poll::Ready(());
@@ -779,6 +793,7 @@ impl<W: TaskWorkflow> Coordinator<W> {
                     self.micro_tx.clone(),
                     reg.directive_rx,
                     self.cancel_token.child_token(),
+                    closing_budget(self.config.drain_timeout),
                 );
                 let abort_handle = self.join_set.spawn(async move {
                     let join_id = tokio::task::id();
@@ -814,6 +829,7 @@ impl<W: TaskWorkflow> Coordinator<W> {
             self.micro_tx.clone(),
             reg.directive_rx,
             self.cancel_token.child_token(),
+            closing_budget(self.config.drain_timeout),
         );
         let abort_handle = self.join_set.spawn(async move {
             let join_id = tokio::task::id();

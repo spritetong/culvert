@@ -48,7 +48,6 @@ pub struct ForwardWorkflow {
     heartbeat_interval: Duration,
     idle_timeout: Duration,
     relay_idle_timeout: Duration,
-    drain_timeout: Duration,
     counters: Option<Arc<RelayCounters>>,
     ack_timeout_override: Option<Duration>,
 }
@@ -56,11 +55,12 @@ pub struct ForwardWorkflow {
 impl ForwardWorkflow {
     /// Creates a `ForwardWorkflow` backed by an optional direct `TransportConnector`.
     /// Call `.with_pooled(true)` when paired with a `CoordinatorConfig::forward_pooled(...)` pool.
+    /// `drain_timeout` is owned by the `Coordinator`; the parameter is retained for API stability.
     pub fn new(
         connector: Option<Arc<dyn TransportConnector>>,
         heartbeat_interval: Duration,
         idle_timeout: Duration,
-        drain_timeout: Duration,
+        _drain_timeout: Duration,
     ) -> Self {
         Self {
             connector,
@@ -69,7 +69,6 @@ impl ForwardWorkflow {
             heartbeat_interval,
             idle_timeout,
             relay_idle_timeout: idle_timeout,
-            drain_timeout,
             counters: None,
             ack_timeout_override: None,
         }
@@ -264,7 +263,6 @@ impl TaskWorkflow for ForwardWorkflow {
                 backend,
                 this.heartbeat_interval,
                 relay_idle,
-                this.drain_timeout,
                 this.counters,
             ))
         }

@@ -30,54 +30,34 @@ impl ChannelRelay {
         backend: IoChannel,
         heartbeat_interval: Duration,
         idle_timeout: Duration,
-        drain_timeout: Duration,
         counters: Option<Arc<RelayCounters>>,
     ) -> Self {
         match (frontend, backend) {
             (IoChannel::Stream(a), IoChannel::Stream(b)) => {
-                let mut relay =
-                    DuplexRelay::new(a, b, heartbeat_interval, idle_timeout, drain_timeout);
+                let mut relay = DuplexRelay::new(a, b, heartbeat_interval, idle_timeout);
                 if let Some(c) = counters {
                     relay = relay.with_counters(c);
                 }
                 Self::StreamStream(relay)
             }
             (IoChannel::Datagram(d), IoChannel::Stream(s)) => {
-                let mut relay = DatagramStreamRelay::new(
-                    d,
-                    s,
-                    heartbeat_interval,
-                    idle_timeout,
-                    drain_timeout,
-                    false,
-                );
+                let mut relay =
+                    DatagramStreamRelay::new(d, s, heartbeat_interval, idle_timeout, false);
                 if let Some(c) = counters {
                     relay = relay.with_counters(c);
                 }
                 Self::DatagramStream(relay)
             }
             (IoChannel::Stream(s), IoChannel::Datagram(d)) => {
-                let mut relay = DatagramStreamRelay::new(
-                    d,
-                    s,
-                    heartbeat_interval,
-                    idle_timeout,
-                    drain_timeout,
-                    true,
-                );
+                let mut relay =
+                    DatagramStreamRelay::new(d, s, heartbeat_interval, idle_timeout, true);
                 if let Some(c) = counters {
                     relay = relay.with_counters(c);
                 }
                 Self::DatagramStream(relay)
             }
             (IoChannel::Datagram(a), IoChannel::Datagram(b)) => {
-                let mut relay = DatagramDatagramRelay::new(
-                    a,
-                    b,
-                    heartbeat_interval,
-                    idle_timeout,
-                    drain_timeout,
-                );
+                let mut relay = DatagramDatagramRelay::new(a, b, heartbeat_interval, idle_timeout);
                 if let Some(c) = counters {
                     relay = relay.with_counters(c);
                 }
@@ -115,11 +95,11 @@ pub enum ChannelClosing {
 }
 
 impl ClosingStage for ChannelClosing {
-    async fn run(&mut self) -> Result<(), TaskError> {
+    async fn run(&mut self, budget: Duration) -> Result<(), TaskError> {
         match self {
-            Self::StreamStream(c) => c.run().await,
-            Self::DatagramStream(c) => c.run().await,
-            Self::DatagramDatagram(c) => c.run().await,
+            Self::StreamStream(c) => c.run(budget).await,
+            Self::DatagramStream(c) => c.run(budget).await,
+            Self::DatagramDatagram(c) => c.run(budget).await,
         }
     }
 }

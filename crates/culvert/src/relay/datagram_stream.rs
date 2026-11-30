@@ -44,7 +44,6 @@ pub struct DatagramStreamRelay {
     dgram_to_stream_bytes: u64,
     heartbeat_interval: Duration,
     idle_timeout: Duration,
-    drain_timeout: Duration,
     tick_interval: Duration,
     pump_start_ms: u64,
     last_dgram_activity: Instant,
@@ -62,7 +61,6 @@ impl DatagramStreamRelay {
         stream: Box<dyn TunnelStream>,
         heartbeat_interval: Duration,
         idle_timeout: Duration,
-        drain_timeout: Duration,
         stream_is_first: bool,
     ) -> Self {
         let caps = stream.caps();
@@ -88,7 +86,6 @@ impl DatagramStreamRelay {
             dgram_to_stream_bytes: 0,
             heartbeat_interval,
             idle_timeout,
-            drain_timeout,
             tick_interval,
             pump_start_ms: activity_now_ms(),
             last_dgram_activity: Instant::now(),
@@ -374,11 +371,9 @@ impl ActiveStage for DatagramStreamRelay {
 
     fn into_closing(self, reason: CloseReason) -> Self::Closing {
         self.sync_counters();
-        let drain_timeout = self.drain_timeout;
         DatagramStreamClosing {
             relay: Some(self),
             reason,
-            drain_timeout,
         }
     }
 }
@@ -387,19 +382,16 @@ impl ActiveStage for DatagramStreamRelay {
 pub struct DatagramStreamClosing {
     relay: Option<DatagramStreamRelay>,
     reason: CloseReason,
-    drain_timeout: Duration,
 }
 
 impl ClosingStage for DatagramStreamClosing {
-    fn run(&mut self) -> impl Future<Output = Result<(), TaskError>> + Send {
+    fn run(&mut self, _budget: Duration) -> impl Future<Output = Result<(), TaskError>> + Send {
         let relay = self.relay.take();
         let reason = self.reason;
-        let drain_timeout = self.drain_timeout;
 
-        super::run_bounded_closing(
+        super::run_closing(
             relay,
             reason,
-            drain_timeout,
             |r, cx| r.poll_step_inner(cx, true),
             DatagramStreamRelay::sync_counters,
         )
