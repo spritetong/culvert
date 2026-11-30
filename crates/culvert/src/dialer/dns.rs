@@ -6,8 +6,8 @@
 //! and modern DNS transports (UDP, DoH, DoT, and system/libc resolver).
 //! All comments and docstrings must be in English.
 
+use ahash::AHashMap;
 use parking_lot::RwLock;
-use std::collections::HashMap;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Instant;
@@ -46,7 +46,7 @@ pub enum ParsedDnsServer {
 /// In-memory cached DNS resolver supporting UDP, DoH, DoT, and system libc.
 pub struct CachedDnsResolver {
     config: DnsConfig,
-    cache: RwLock<HashMap<String, (Instant, Vec<IpAddr>)>>,
+    cache: RwLock<AHashMap<String, (Instant, Vec<IpAddr>)>>,
     capacity: usize,
     hickory_resolver: Option<Arc<TokioResolver>>,
     has_system_resolver: bool,
@@ -108,7 +108,7 @@ impl CachedDnsResolver {
 
         Ok(Self {
             config,
-            cache: RwLock::new(HashMap::with_capacity(capacity)),
+            cache: RwLock::new(AHashMap::with_capacity(capacity)),
             capacity,
             hickory_resolver,
             has_system_resolver,

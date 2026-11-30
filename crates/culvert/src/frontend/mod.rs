@@ -10,10 +10,11 @@ use crate::io::addr::{L4Protocol, MappingSpec, PeerAddr};
 use crate::io::channel::IoChannel;
 use crate::io::error::TunnelError;
 use crate::io::stream::BoxFuture;
+use ahash::AHashMap;
+use parking_lot::RwLock;
 use reusable_future::ReusableFutureRef;
-use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -47,29 +48,22 @@ pub trait FrontendFactory: Send + Sync + 'static {
 }
 
 pub struct FrontendRegistry {
-    factories: RwLock<HashMap<L4Protocol, Arc<dyn FrontendFactory>>>,
+    factories: RwLock<AHashMap<L4Protocol, Arc<dyn FrontendFactory>>>,
 }
 
 impl FrontendRegistry {
     pub fn new() -> Self {
         Self {
-            factories: RwLock::new(HashMap::new()),
+            factories: RwLock::new(AHashMap::new()),
         }
     }
 
     pub fn register(&self, factory: Arc<dyn FrontendFactory>) {
-        self.factories
-            .write()
-            .expect("frontend registry lock poisoned")
-            .insert(factory.protocol(), factory);
+        self.factories.write().insert(factory.protocol(), factory);
     }
 
     pub fn lookup(&self, protocol: L4Protocol) -> Option<Arc<dyn FrontendFactory>> {
-        self.factories
-            .read()
-            .expect("frontend registry lock poisoned")
-            .get(&protocol)
-            .cloned()
+        self.factories.read().get(&protocol).cloned()
     }
 }
 

@@ -5,7 +5,6 @@
 //! Declarative YAML configuration data models.
 //! All comments and docstrings must be in English.
 
-use crate::core::error::TunnelError;
 use crate::io::addr::L4Protocol;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -555,48 +554,42 @@ pub(crate) mod humantime_serde_opt {
 }
 
 /// Client authentication mode for TLS server termination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(ascii_case_insensitive)]
 pub enum ClientAuthMode {
     /// No client certificate requested or verified.
     #[default]
+    #[strum(to_string = "none", serialize = "off", serialize = "disabled")]
     None,
     /// Client certificate requested; connection allowed even if none presented,
     /// but verified against trusted client CA if presented.
+    #[strum(to_string = "optional", serialize = "want")]
     Optional,
     /// Client certificate mandatory and verified against trusted client CA.
     /// Handshake fails if omitted or invalid.
+    #[strum(
+        to_string = "required",
+        serialize = "require",
+        serialize = "mandatory",
+        serialize = "need",
+        serialize = "on"
+    )]
     Required,
 }
 
 impl ClientAuthMode {
     pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Optional => "optional",
-            Self::Required => "required",
-        }
-    }
-}
-
-impl std::fmt::Display for ClientAuthMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ClientAuthMode {
-    type Err = TunnelError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "none" | "off" | "disabled" => Ok(Self::None),
-            "optional" | "want" => Ok(Self::Optional),
-            "required" | "require" | "mandatory" | "need" | "on" => Ok(Self::Required),
-            other => Err(TunnelError::Config(format!(
-                "Unsupported client_auth mode '{}'. Expected 'none', 'optional', or 'required'.",
-                other
-            ))),
-        }
+        (*self).into()
     }
 }
 
@@ -615,7 +608,12 @@ impl<'de> Deserialize<'de> for ClientAuthMode {
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        s.parse::<Self>().map_err(serde::de::Error::custom)
+        s.trim().parse::<Self>().map_err(|_| {
+            serde::de::Error::custom(format!(
+                "Unsupported client_auth mode '{}'. Expected 'none', 'optional', or 'required'.",
+                s.trim()
+            ))
+        })
     }
 }
 

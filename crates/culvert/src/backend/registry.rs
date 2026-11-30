@@ -5,7 +5,7 @@
 //! Backend driver registry for dynamic pluggable protocol dispatch.
 //! All comments and docstrings must be in English.
 
-use std::collections::HashMap;
+use ahash::AHashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -17,7 +17,7 @@ use crate::io::error::TunnelError;
 /// Global transport registry managing driver instances.
 #[derive(Clone)]
 pub struct TransportRegistry {
-    drivers: Arc<HashMap<&'static str, Arc<dyn TransportDriver>>>,
+    drivers: Arc<AHashMap<&'static str, Arc<dyn TransportDriver>>>,
 }
 
 impl Default for TransportRegistry {
@@ -35,7 +35,7 @@ impl TransportRegistry {
     /// Creates a new empty `TransportRegistry`.
     pub fn new() -> Self {
         Self {
-            drivers: Arc::new(HashMap::new()),
+            drivers: Arc::new(AHashMap::new()),
         }
     }
 

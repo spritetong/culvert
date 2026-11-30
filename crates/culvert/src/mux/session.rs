@@ -28,9 +28,9 @@ use crate::core::stream::TunnelStream;
 use crate::mux::frame::{FrameType, MuxCodec, MuxFrame};
 use crate::mux::stream::MuxStream;
 
-type ActiveStreamHandle = (mpsc::Sender<Bytes>, Arc<AtomicBool>);
-type ActiveStreamsMap = Arc<DashMap<u32, ActiveStreamHandle>>;
-type ClosedStreamsMap = Arc<DashMap<u32, Arc<AtomicBool>>>;
+pub(crate) type ActiveStreamHandle = (mpsc::Sender<Bytes>, Arc<AtomicBool>);
+pub(crate) type ActiveStreamsMap = Arc<DashMap<u32, ActiveStreamHandle, ahash::RandomState>>;
+type ClosedStreamsMap = Arc<DashMap<u32, Arc<AtomicBool>, ahash::RandomState>>;
 
 /// Multiplex session driving multiple logical streams over a single underlying transport.
 #[derive(Clone)]
@@ -63,8 +63,8 @@ impl MuxSession {
 
         let initial_id = if is_client { 1 } else { 2 };
         let next_stream_id = Arc::new(AtomicU32::new(initial_id));
-        let active_streams: ActiveStreamsMap = Arc::new(DashMap::new());
-        let closed_streams: ClosedStreamsMap = Arc::new(DashMap::new());
+        let active_streams: ActiveStreamsMap = Arc::new(DashMap::default());
+        let closed_streams: ClosedStreamsMap = Arc::new(DashMap::default());
 
         let session = Self {
             tx_frames: tx_frames.clone(),

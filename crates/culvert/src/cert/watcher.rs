@@ -5,7 +5,7 @@
 //! File system watcher with asynchronous debouncing for certificate hot-reloading.
 //! All comments and docstrings must be in English.
 
-use std::collections::HashSet;
+use ahash::AHashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +34,7 @@ fn is_change_event_kind(kind: &EventKind) -> bool {
 /// through a debounce quiet window to avoid partial-write race conditions.
 pub struct CertFileWatcher {
     _watcher: RecommendedWatcher,
-    watched_paths: Arc<HashSet<PathBuf>>,
+    watched_paths: Arc<AHashSet<PathBuf>>,
 }
 
 impl CertFileWatcher {
@@ -53,8 +53,8 @@ impl CertFileWatcher {
         let (tx, mut rx) = mpsc::unbounded_channel::<()>();
 
         // Canonicalize paths if possible, or keep absolute representations
-        let mut canonical_paths = HashSet::new();
-        let mut watch_dirs = HashSet::new();
+        let mut canonical_paths = AHashSet::new();
+        let mut watch_dirs = AHashSet::new();
 
         for p in &paths {
             let abs_path = if p.is_absolute() {
@@ -161,7 +161,7 @@ impl CertFileWatcher {
     }
 
     /// Returns the set of watched file paths.
-    pub fn watched_paths(&self) -> &HashSet<PathBuf> {
+    pub fn watched_paths(&self) -> &AHashSet<PathBuf> {
         &self.watched_paths
     }
 }

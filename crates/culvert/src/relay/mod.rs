@@ -38,7 +38,7 @@ pub(super) async fn run_closing<R>(
     {
         // Sync counters on drop as well so bytes flushed during drain are not
         // lost if the caller cancels this future on Closing budget overrun.
-        let mut guard = scopeguard::guard(r, |r: &mut R| sync_counters(r));
+        let mut guard = std::mem::DropGuard::new(r, |r: &mut R| sync_counters(r));
         std::future::poll_fn(|cx| poll_drain(&mut **guard, cx)).await?;
     }
     drop(relay);

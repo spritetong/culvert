@@ -926,10 +926,9 @@ mod tests {
         struct HangingRecvStream(Arc<AtomicBool>);
         impl H3RecvStream for HangingRecvStream {
             async fn recv_chunk(&mut self) -> Result<Option<Bytes>, io::Error> {
-                let flag = Arc::clone(&self.0);
-                scopeguard::defer! {
+                let _guard = std::mem::DropGuard::new(Arc::clone(&self.0), |flag| {
                     flag.store(true, Ordering::SeqCst);
-                }
+                });
                 std::future::pending::<()>().await;
                 Ok(None)
             }

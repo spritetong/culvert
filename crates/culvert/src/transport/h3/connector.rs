@@ -671,11 +671,11 @@ impl H3Connector {
         // Send handshake control header over the raw QUIC stream
         let handshake_meta = crate::transport::StreamMetadata {
             mode: self.mode,
-            session_id: session_id.map(|s| s.to_string()),
+            session_id: session_id.map(Into::into),
             target: Some(target.clone()),
             pool_idle,
             protocol,
-            tunnel_id: tunnel_id.map(|s| s.to_string()),
+            tunnel_id: tunnel_id.map(Into::into),
         };
 
         let handshake_bytes = rmp_serde::to_vec_named(&handshake_meta)

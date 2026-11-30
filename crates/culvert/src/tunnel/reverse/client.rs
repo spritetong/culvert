@@ -780,9 +780,9 @@ mod tests {
         ) -> BoxFuture<'a, Result<IoChannel, TunnelError>> {
             let dropped = Arc::clone(&self.dropped);
             Box::pin(async move {
-                scopeguard::defer! {
-                    dropped.store(true, Ordering::Release);
-                }
+                let _guard = std::mem::DropGuard::new(dropped, |flag| {
+                    flag.store(true, Ordering::Release);
+                });
                 std::future::pending::<Result<IoChannel, TunnelError>>().await
             })
         }
@@ -835,9 +835,9 @@ mod tests {
             Duration::from_millis(500),
             workflow.pair_on_demand(
                 async move {
-                    scopeguard::defer! {
-                        local_dropped_flag.store(true, Ordering::Release);
-                    }
+                    let _guard = std::mem::DropGuard::new(local_dropped_flag, |flag| {
+                        flag.store(true, Ordering::Release);
+                    });
                     std::future::pending::<Result<IoChannel, TunnelError>>().await
                 },
                 async {

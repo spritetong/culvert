@@ -18,10 +18,10 @@ use crate::core::state::{
 };
 use crate::core::stream::BoxFuture;
 use crate::core::task::{InitialTaskPhase, IoTask};
+use ahash::AHashMap;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use reusable_future::{Context, Poll, ReusableFutureRef, poll_fn};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -462,7 +462,7 @@ pub struct Coordinator<W: TaskWorkflow> {
     workflow: Arc<W>,
     engine: StateEngine<W::Input>,
     join_set: JoinSet<TaskReport>,
-    join_tasks: HashMap<tokio::task::Id, TaskId>,
+    join_tasks: AHashMap<tokio::task::Id, TaskId>,
     config: CoordinatorConfig,
     dial: Option<DialDriver>,
     drain_sleep: ReusableFutureRef<'static, ()>,
@@ -508,7 +508,7 @@ impl<W: TaskWorkflow> Coordinator<W> {
             workflow: Arc::new(workflow),
             engine: StateEngine::new(),
             join_set: JoinSet::new(),
-            join_tasks: HashMap::new(),
+            join_tasks: AHashMap::new(),
             config,
             dial,
             drain_sleep: Default::default(),

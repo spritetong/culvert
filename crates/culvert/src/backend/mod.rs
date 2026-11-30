@@ -12,6 +12,7 @@ use crate::io::addr::{L4Protocol, TargetAddr};
 use crate::io::channel::IoChannel;
 use crate::io::error::TunnelError;
 use crate::io::stream::BoxFuture;
+use compact_str::CompactString;
 use reusable_future::ReusableFutureRef;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -22,14 +23,14 @@ pub mod registry;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamMetadata {
     pub mode: TunnelMode,
-    pub session_id: Option<String>,
+    pub session_id: Option<CompactString>,
     pub target: Option<TargetAddr>,
     #[serde(default)]
     pub pool_idle: bool,
     #[serde(default)]
     pub protocol: L4Protocol,
     #[serde(default)]
-    pub tunnel_id: Option<String>,
+    pub tunnel_id: Option<CompactString>,
 }
 
 /// Result type produced when accepting a channel from a `TransportListener`.

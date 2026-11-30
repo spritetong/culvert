@@ -5,10 +5,10 @@
 //! UDP datagram frontend implementing peer-based NAT flow demultiplexing.
 //! All comments and docstrings must be in English.
 
+use ahash::AHashMap;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use reusable_future::ReusableFutureRef;
-use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,7 +33,7 @@ use crate::io::error::TunnelError;
 use crate::io::stream::BoxFuture;
 
 /// Session table mapping client `SocketAddr` -> `(flow_id, inbound_sender)`.
-type UdpSessionMap = HashMap<SocketAddr, (u64, mpsc::Sender<Datagram>, Arc<AtomicUsize>)>;
+type UdpSessionMap = AHashMap<SocketAddr, (u64, mpsc::Sender<Datagram>, Arc<AtomicUsize>)>;
 
 fn try_reserve_session_bytes(queued: &AtomicUsize, amount: usize) -> bool {
     queued
@@ -144,7 +144,7 @@ impl UdpFrontend {
         };
 
         let socket = Arc::new(socket);
-        let sessions: Arc<Mutex<UdpSessionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let sessions: Arc<Mutex<UdpSessionMap>> = Arc::new(Mutex::new(AHashMap::new()));
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPTED_STREAM_QUEUE_SIZE);
         let cancel_token = CancellationToken::new();
 

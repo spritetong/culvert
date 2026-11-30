@@ -538,7 +538,7 @@ impl H3Listener {
                                         .headers()
                                         .get(HEADER_SESSION_ID)
                                         .and_then(|v| v.to_str().ok())
-                                        .map(|s| s.to_string());
+                                        .map(Into::into);
 
                                     let pool_idle = req
                                         .headers()
@@ -551,7 +551,7 @@ impl H3Listener {
                                         .headers()
                                         .get(HEADER_TUNNEL_ID)
                                         .and_then(|v| v.to_str().ok())
-                                        .map(|s| s.to_string());
+                                        .map(Into::into);
 
                                     let protocol = match req
                                         .headers()

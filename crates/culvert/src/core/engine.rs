@@ -10,7 +10,8 @@ use crate::core::state::{
     ExternalState, IdleId, IdlePolicy, JobId, PoolStats, PooledTransport, TaskDirective, TaskId,
     TunnelPhase, WaitResult,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use ahash::{AHashMap, AHashSet};
+use std::collections::VecDeque;
 use tokio::sync::{mpsc, oneshot};
 
 /// Maximum number of concurrent inter-task state waiters tracked by `StateEngine`.
@@ -90,7 +91,7 @@ pub struct StateEngine<I> {
     next_task_seq: u64,
     next_job_seq: u64,
     next_idle_seq: u64,
-    tasks: HashMap<TaskId, TaskEntry<I>>,
+    tasks: AHashMap<TaskId, TaskEntry<I>>,
     empty_tasks: VecDeque<TaskId>,
     idle_tasks: VecDeque<TaskId>,
     waiting_transports: VecDeque<TransportWaiter>,
@@ -108,7 +109,7 @@ impl<I> StateEngine<I> {
             next_task_seq: 1,
             next_job_seq: 1,
             next_idle_seq: 1,
-            tasks: HashMap::new(),
+            tasks: AHashMap::new(),
             empty_tasks: VecDeque::new(),
             idle_tasks: VecDeque::new(),
             waiting_transports: VecDeque::new(),
@@ -739,7 +740,7 @@ impl<I> StateEngine<I> {
 
     fn would_create_cycle(&mut self, waiter: TaskId, target: TaskId) -> bool {
         self.purge_closed_waiters();
-        let mut visited = HashSet::new();
+        let mut visited = AHashSet::new();
         let mut queue = VecDeque::new();
         queue.push_back(target);
         while let Some(node) = queue.pop_front() {

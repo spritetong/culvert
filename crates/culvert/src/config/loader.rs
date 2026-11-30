@@ -7,7 +7,7 @@
 
 use crate::config::model::AppConfig;
 use crate::core::error::TunnelError;
-use std::collections::HashSet;
+use ahash::AHashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -261,8 +261,8 @@ impl ConfigLoader {
         }
 
         // 7. Tunnel configurations validation
-        let mut seen_tags = HashSet::new();
-        let mut seen_forward_binds = HashSet::new();
+        let mut seen_tags = AHashSet::new();
+        let mut seen_forward_binds = AHashSet::new();
 
         for tunnel in &config.tunnels {
             if tunnel.tag.trim().is_empty() {

@@ -23,6 +23,7 @@ use crate::core::stream::{BoxFuture, TunnelStream};
 use crate::frontend;
 use crate::io::addr::{L4Protocol, MappingSpec, PeerAddr, TargetAddr, canonical_reverse_key};
 use crate::tunnel::reverse::{ReverseServerRunner, ReverseSignaler, ReverseVisitorWorkflow};
+use compact_str::{CompactString, format_compact};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use futures_util::{SinkExt, StreamExt};
@@ -89,12 +90,12 @@ impl ReverseIdleTarget {
 /// Active grace-period registration preserving a bound reverse listener across brief disconnects.
 #[doc(hidden)]
 pub struct GraceHandle {
-    key: String,
+    key: CompactString,
     slot_id: u64,
     rx: mpsc::Receiver<ReattachPayload>,
     closed_flag: Arc<AtomicBool>,
     closed_notify: Arc<Notify>,
-    registry: Arc<DashMap<String, GraceSlot>>,
+    registry: Arc<DashMap<CompactString, GraceSlot, ahash::RandomState>>,
     finished: bool,
 }
 
@@ -124,7 +125,7 @@ impl GraceHandle {
             self.finished = true;
             self.rx.close();
             self.registry
-                .remove_if(&self.key, |_, slot| slot.id == self.slot_id);
+                .remove_if(self.key.as_str(), |_, slot| slot.id == self.slot_id);
             self.closed_flag.store(true, Ordering::Release);
             self.closed_notify.notify_waiters();
         }
@@ -139,7 +140,7 @@ impl Drop for GraceHandle {
 
 struct PendingSessionGuard {
     hub: Arc<ReverseSessionHub>,
-    session_id: String,
+    session_id: CompactString,
     gate: Arc<SendCommitGate>,
     rx: Option<oneshot::Receiver<Box<dyn TunnelStream>>>,
     linger_timeout: Duration,
@@ -228,10 +229,11 @@ impl Drop for RegisteredCoordinatorGuard {
 /// coordinating grace-period control channel reattachment.
 #[derive(Default)]
 pub struct ReverseSessionHub {
-    pending_sessions: DashMap<String, oneshot::Sender<Box<dyn TunnelStream>>>,
-    reverse_coordinators: DashMap<String, Arc<ReverseIdleTarget>>,
-    tunnel_coordinators: DashMap<String, Arc<ReverseIdleTarget>>,
-    grace_listeners: Arc<DashMap<String, GraceSlot>>,
+    pending_sessions:
+        DashMap<CompactString, oneshot::Sender<Box<dyn TunnelStream>>, ahash::RandomState>,
+    reverse_coordinators: DashMap<CompactString, Arc<ReverseIdleTarget>, ahash::RandomState>,
+    tunnel_coordinators: DashMap<CompactString, Arc<ReverseIdleTarget>, ahash::RandomState>,
+    grace_listeners: Arc<DashMap<CompactString, GraceSlot, ahash::RandomState>>,
     next_grace_id: AtomicU64,
 }
 
@@ -244,7 +246,7 @@ impl ReverseSessionHub {
     /// Registers a pending session ID with an atomic commit-guarded cleanup drop handler.
     fn register_guarded(
         self: &Arc<Self>,
-        session_id: String,
+        session_id: CompactString,
         gate: Arc<SendCommitGate>,
         linger_timeout: Duration,
     ) -> PendingSessionGuard {
@@ -302,7 +304,7 @@ impl ReverseSessionHub {
         let target_addr = target?;
         let key = canonical_reverse_key(protocol, &target_addr.to_string());
         self.reverse_coordinators
-            .get(&key)
+            .get(key.as_str())
             .map(|entry| (entry.coord.clone(), entry.current_generation()))
     }
 
@@ -323,7 +325,10 @@ impl ReverseSessionHub {
         if let Some(ref tid) = tunnel_id {
             // Mutate `listeners` under the DashMap Entry shard write lock so registration can
             // never read an Arc that an interleaving last-unregister is about to remove and stop.
-            let slot = match self.tunnel_coordinators.entry(tid.clone()) {
+            let slot = match self
+                .tunnel_coordinators
+                .entry(CompactString::from(tid.as_str()))
+            {
                 Entry::Occupied(entry) => {
                     let existing = Arc::clone(entry.get());
                     existing.listeners.fetch_add(1, Ordering::AcqRel);
@@ -358,7 +363,7 @@ impl ReverseSessionHub {
             };
             (slot, guard)
         } else {
-            let key = canonical_reverse_key(protocol, listen_addr);
+            let key = CompactString::from(canonical_reverse_key(protocol, listen_addr));
             let workflow = ReverseVisitorWorkflow::new(
                 fallback_signaler,
                 heartbeat_interval,
@@ -403,7 +408,7 @@ impl ReverseSessionHub {
                 })
                 .is_some()
         } else {
-            let key = canonical_reverse_key(protocol, listen_addr);
+            let key = CompactString::from(canonical_reverse_key(protocol, listen_addr));
             self.reverse_coordinators
                 .remove_if(&key, |_, current| {
                     current.coord.same_coordinator(&target.coord)
@@ -434,7 +439,10 @@ impl ReverseSessionHub {
         );
 
         match new_tunnel_id {
-            Some(new_tid) => match self.tunnel_coordinators.entry(new_tid.clone()) {
+            Some(new_tid) => match self
+                .tunnel_coordinators
+                .entry(CompactString::from(new_tid.as_str()))
+            {
                 Entry::Vacant(entry) => {
                     guard.target.listeners.fetch_add(1, Ordering::AcqRel);
                     entry.insert(Arc::clone(&guard.target));
@@ -452,7 +460,7 @@ impl ReverseSessionHub {
                 }
             },
             None => {
-                let key = canonical_reverse_key(protocol, listen_addr);
+                let key = CompactString::from(canonical_reverse_key(protocol, listen_addr));
                 self.reverse_coordinators
                     .insert(key, Arc::clone(&guard.target));
                 guard.tunnel_id = None;
@@ -462,7 +470,7 @@ impl ReverseSessionHub {
 
     #[doc(hidden)]
     pub fn register_grace_listener(&self, protocol: L4Protocol, listen_addr: &str) -> GraceHandle {
-        let key = canonical_reverse_key(protocol, listen_addr);
+        let key = CompactString::from(canonical_reverse_key(protocol, listen_addr));
         let slot_id = self.next_grace_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(4);
         let closed_flag = Arc::new(AtomicBool::new(false));
@@ -497,7 +505,7 @@ impl ReverseSessionHub {
     ) -> Result<(), ReattachPayload> {
         let key = canonical_reverse_key(protocol, listen_addr);
         loop {
-            let (tx, closed_flag, closed_notify) = match self.grace_listeners.get(&key) {
+            let (tx, closed_flag, closed_notify) = match self.grace_listeners.get(key.as_str()) {
                 Some(entry) => (
                     entry.tx.clone(),
                     Arc::clone(&entry.closed_flag),
@@ -568,13 +576,13 @@ impl ReverseSignaler for RouterReverseSignaler {
 
         Box::pin(async move {
             let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-            let session_id = format!("rs-{seq}");
+            let session_id = format_compact!("rs-{seq}");
             let gate = Arc::new(SendCommitGate::new());
             let mut guard =
                 hub.register_guarded(session_id.clone(), Arc::clone(&gate), pair_timeout);
 
             let msg = ControlMessage::NewConnection {
-                session_id,
+                session_id: session_id.into_string(),
                 client_addr: visitor_peer.to_string(),
             };
             if let Err(err) = router.send_with_gate(msg, gate).await {

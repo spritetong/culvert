@@ -23,7 +23,20 @@ use tokio::sync::oneshot;
 ///
 /// A `TaskId` remains constant across multiple work cycles (`Empty -> ... -> Empty`)
 /// until the worker task exits to `Closed`. Individual work cycles are identified by [`JobId`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    derive_more::Display,
+    derive_more::From,
+    derive_more::Into,
+)]
+#[display("task#{_0}")]
 pub struct TaskId(u64);
 
 impl TaskId {
@@ -40,14 +53,21 @@ impl TaskId {
     }
 }
 
-impl fmt::Display for TaskId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "task#{}", self.0)
-    }
-}
-
 /// Monotonically increasing identifier of one job cycle executed on an `IoTask`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    derive_more::Display,
+    derive_more::From,
+    derive_more::Into,
+)]
+#[display("job#{_0}")]
 pub struct JobId(u64);
 
 impl JobId {
@@ -64,14 +84,21 @@ impl JobId {
     }
 }
 
-impl fmt::Display for JobId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "job#{}", self.0)
-    }
-}
-
 /// Monotonically increasing identifier for one idle transport residency on an `IoTask`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    derive_more::Display,
+    derive_more::From,
+    derive_more::Into,
+)]
+#[display("idle#{_0}")]
 pub struct IdleId(u64);
 
 impl IdleId {
@@ -88,14 +115,8 @@ impl IdleId {
     }
 }
 
-impl fmt::Display for IdleId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "idle#{}", self.0)
-    }
-}
-
 /// External lifecycle states of an `IoTask` as tracked by the Coordinator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display)]
 pub enum ExternalState {
     /// Task is idle with zero I/O resources, awaiting `Assign`, `SupplyIdle`, or `Shutdown`.
     Empty,
@@ -141,19 +162,6 @@ impl ExternalState {
             Self::Closing => 4,
             Self::Closed => 5,
         }
-    }
-}
-
-impl fmt::Display for ExternalState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Empty => "Empty",
-            Self::Idle => "Idle",
-            Self::Connecting => "Connecting",
-            Self::Active => "Active",
-            Self::Closing => "Closing",
-            Self::Closed => "Closed",
-        })
     }
 }
 
@@ -346,7 +354,7 @@ pub struct PoolStats {
 }
 
 /// Tunnel-level coordination phase owned exclusively by the Coordinator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display)]
 pub enum TunnelPhase {
     /// Accepting new work and recycling completed tasks back to `Empty`.
     Running,
@@ -363,17 +371,6 @@ impl TunnelPhase {
     #[inline]
     pub const fn accepts_work(self) -> bool {
         matches!(self, Self::Running)
-    }
-}
-
-impl fmt::Display for TunnelPhase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Running => "Running",
-            Self::Draining => "Draining",
-            Self::ForceStopping => "ForceStopping",
-            Self::Stopped => "Stopped",
-        })
     }
 }
 

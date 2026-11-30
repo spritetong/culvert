@@ -11,7 +11,19 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 /// Transport-layer protocol of a port mapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
 pub enum L4Protocol {
     #[default]
     Tcp,
@@ -22,31 +34,7 @@ impl L4Protocol {
     /// Returns the canonical display string (`"tcp"` or `"udp"`).
     #[inline]
     pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Tcp => crate::consts::TUNNEL_PROTO_TCP,
-            Self::Udp => crate::consts::TUNNEL_PROTO_UDP,
-        }
-    }
-}
-
-impl std::fmt::Display for L4Protocol {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for L4Protocol {
-    type Err = TunnelError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "tcp" => Ok(Self::Tcp),
-            "udp" => Ok(Self::Udp),
-            other => Err(TunnelError::Config(format!(
-                "Unsupported L4 protocol '{}'. Expected 'TCP' or 'UDP'.",
-                other
-            ))),
-        }
+        (*self).into()
     }
 }
 
@@ -80,7 +68,12 @@ impl<'de> Deserialize<'de> for L4Protocol {
             where
                 E: serde::de::Error,
             {
-                value.parse().map_err(serde::de::Error::custom)
+                value.trim().parse().map_err(|_| {
+                    serde::de::Error::custom(format!(
+                        "Unsupported L4 protocol '{}'. Expected 'TCP' or 'UDP'.",
+                        value.trim()
+                    ))
+                })
             }
         }
 

@@ -5,8 +5,10 @@
 //! Decoupled signaling channel actor and handles for reverse tunnel control.
 //! All comments and docstrings must be in English.
 
+use ahash::AHashSet;
+use compact_str::CompactString;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -186,8 +188,8 @@ impl SignalingHandle {
 /// Bounded sliding-window deduplication filter ensuring idempotent command execution across dual channels.
 #[derive(Debug, Clone)]
 pub struct CommandDeduplicator {
-    seen: HashSet<String>,
-    queue: VecDeque<String>,
+    seen: AHashSet<CompactString>,
+    queue: VecDeque<CompactString>,
     capacity: usize,
 }
 
@@ -195,7 +197,7 @@ impl CommandDeduplicator {
     /// Creates a deduplicator with the specified capacity limit.
     pub fn new(capacity: usize) -> Self {
         Self {
-            seen: HashSet::with_capacity(capacity),
+            seen: AHashSet::with_capacity(capacity),
             queue: VecDeque::with_capacity(capacity),
             capacity: capacity.max(1),
         }
@@ -211,8 +213,9 @@ impl CommandDeduplicator {
         {
             self.seen.remove(&oldest);
         }
-        self.seen.insert(id.to_string());
-        self.queue.push_back(id.to_string());
+        let compact = CompactString::from(id);
+        self.seen.insert(compact.clone());
+        self.queue.push_back(compact);
         true
     }
 
@@ -445,10 +448,10 @@ impl SignalingChannel {
     ) where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        scopeguard::defer! {
+        let _exit_guard = std::mem::DropGuard::new(sink.clone(), |sink| {
             sink.active_actors.fetch_sub(1, Ordering::SeqCst);
             sink.actor_exit_notify.notify_waiters();
-        }
+        });
         let probe_deadline = sleep(config.heartbeat_interval);
         let idle_deadline = sleep(config.idle_timeout);
         tokio::pin!(probe_deadline);

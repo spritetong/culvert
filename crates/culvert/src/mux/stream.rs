@@ -12,15 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes};
-use dashmap::DashMap;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::PollSender;
 
 use crate::core::stream::{HeartbeatStatus, StreamCaps, TunnelStream};
 use crate::mux::frame::{MAX_FRAME_PAYLOAD_SIZE, MuxFrame};
-
-type ActiveStreamsMap = Arc<DashMap<u32, (mpsc::Sender<Bytes>, Arc<AtomicBool>)>>;
+use crate::mux::session::ActiveStreamsMap;
 
 /// A logical bi-directional multiplexed sub-stream.
 pub struct MuxStream {

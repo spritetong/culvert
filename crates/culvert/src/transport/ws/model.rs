@@ -249,11 +249,11 @@ impl WsHandshakeHeaders {
 
         StreamMetadata {
             mode: self.tunnel_mode,
-            session_id: self.session_id.clone(),
+            session_id: self.session_id.as_deref().map(Into::into),
             target,
             pool_idle: self.pool_idle,
             protocol: self.protocol,
-            tunnel_id: self.tunnel_id.clone(),
+            tunnel_id: self.tunnel_id.as_deref().map(Into::into),
         }
     }
 }
@@ -286,7 +286,7 @@ mod tests {
         let metadata = parsed.to_stream_metadata();
         assert_eq!(metadata.mode, TunnelMode::Forward);
         assert_eq!(metadata.protocol, L4Protocol::Tcp);
-        assert_eq!(metadata.session_id, Some("sess_abc".to_string()));
+        assert_eq!(metadata.session_id.as_deref(), Some("sess_abc"));
         assert_eq!(
             metadata.target,
             Some(TargetAddr::Ip("127.0.0.1:22".parse().unwrap()))
