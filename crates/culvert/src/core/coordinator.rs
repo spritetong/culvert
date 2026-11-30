@@ -17,15 +17,14 @@ use crate::core::state::{
 };
 use crate::core::stream::BoxFuture;
 use crate::core::task::{InitialTaskPhase, IoTask};
-use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
+use reusable_future::{Context, Poll, ReusableFutureRef, poll_fn};
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
 const COORDINATOR_EVENT_QUEUE_CAPACITY: usize = 1024;
@@ -76,11 +75,6 @@ pub enum Microtask {
         desired: ExternalState,
         reply: oneshot::Sender<WaitResult>,
     },
-}
-
-enum DialEvent {
-    Dialed(Result<PooledTransport, TunnelError>),
-    RetryReady,
 }
 
 /// Normal-priority external events handled by the Coordinator.
@@ -384,7 +378,7 @@ struct DialDriver {
     in_flight: FuturesUnordered<BoxFuture<'static, Result<PooledTransport, TunnelError>>>,
     next_retry_at: Instant,
     backoff: Duration,
-    retry_sleep: Option<Pin<Box<Sleep>>>,
+    retry_sleep: ReusableFutureRef<'static, ()>,
 }
 
 impl DialDriver {
@@ -395,7 +389,7 @@ impl DialDriver {
             in_flight: FuturesUnordered::new(),
             next_retry_at: Instant::now(),
             backoff,
-            retry_sleep: None,
+            retry_sleep: Default::default(),
         }
     }
 
@@ -403,7 +397,7 @@ impl DialDriver {
         if pending_waiters == 0 && self.in_flight.is_empty() {
             self.next_retry_at = Instant::now();
             self.backoff = self.cfg.backoff_base;
-            self.retry_sleep = None;
+            self.retry_sleep.reset();
         }
     }
 
@@ -425,10 +419,9 @@ impl DialDriver {
                 break;
             }
             if now < self.next_retry_at {
-                if in_flight == 0 && self.retry_sleep.is_none() {
-                    self.retry_sleep = Some(Box::pin(tokio::time::sleep_until(
-                        self.next_retry_at.into(),
-                    )));
+                if in_flight == 0 && self.retry_sleep.is_empty() {
+                    self.retry_sleep
+                        .set(|| tokio::time::sleep_until(self.next_retry_at.into()));
                 }
                 break;
             }
@@ -450,7 +443,7 @@ impl DialDriver {
 
     fn clear_on_stop(&mut self) {
         self.in_flight.clear();
-        self.retry_sleep = None;
+        self.retry_sleep.reset();
     }
 }
 
@@ -463,11 +456,10 @@ pub struct Coordinator<W: TaskWorkflow> {
     join_tasks: HashMap<tokio::task::Id, TaskId>,
     config: CoordinatorConfig,
     dial: Option<DialDriver>,
-    drain_sleep: Option<Pin<Box<Sleep>>>,
+    drain_sleep: ReusableFutureRef<'static, ()>,
     cancel_token: CancellationToken,
     micro_tx: mpsc::UnboundedSender<Microtask>,
     micro_rx: mpsc::UnboundedReceiver<Microtask>,
-    _keep_event_tx: mpsc::Sender<CoordinatorEvent<W::Input>>,
     event_rx: mpsc::Receiver<CoordinatorEvent<W::Input>>,
     completed_jobs: Vec<CompletedJob>,
 }
@@ -510,11 +502,10 @@ impl<W: TaskWorkflow> Coordinator<W> {
             join_tasks: HashMap::new(),
             config,
             dial,
-            drain_sleep: None,
+            drain_sleep: Default::default(),
             cancel_token,
             micro_tx,
             micro_rx,
-            _keep_event_tx: event_tx,
             event_rx,
             completed_jobs: Vec::new(),
         };
@@ -524,6 +515,9 @@ impl<W: TaskWorkflow> Coordinator<W> {
     }
 
     async fn run(mut self) -> CoordinatorSummary {
+        let cancelled = self.cancel_token.clone().cancelled_owned();
+        tokio::pin!(cancelled);
+
         loop {
             self.drain_microtasks();
             self.replenish_dials_if_needed();
@@ -532,55 +526,55 @@ impl<W: TaskWorkflow> Coordinator<W> {
                 break;
             }
 
-            let has_dial_work = self
-                .dial
-                .as_ref()
-                .is_some_and(|d| !d.in_flight.is_empty() || d.retry_sleep.is_some());
+            poll_fn(|cx| {
+                if !matches!(
+                    self.engine.phase(),
+                    TunnelPhase::ForceStopping | TunnelPhase::Stopped
+                ) && cancelled.poll_unpin(cx).is_ready()
+                {
+                    self.begin_force_stop();
+                    return Poll::Ready(());
+                }
 
-            tokio::select! {
-                biased;
-                _ = self.cancel_token.cancelled(), if !matches!(self.engine.phase(), TunnelPhase::ForceStopping | TunnelPhase::Stopped) => {
-                    self.drain_sleep = None;
-                    if let Some(ref mut d) = self.dial {
-                        d.clear_on_stop();
-                    }
-                    self.engine.begin_force_stop();
-                }
-                micro_opt = self.micro_rx.recv() => {
-                    let Some(micro) = micro_opt else {
-                        unreachable!("Coordinator retains micro_tx so micro_rx never closes");
-                    };
-                    self.handle_microtask(micro);
-                    self.drain_microtasks();
-                }
-                Some(dial_evt) = Self::poll_dial(&mut self.dial), if has_dial_work => {
-                    match dial_evt {
-                        DialEvent::Dialed(dial_res) => self.handle_dial_result(dial_res),
-                        DialEvent::RetryReady => {
-                            if let Some(ref mut d) = self.dial {
-                                d.retry_sleep = None;
-                            }
+                if let Poll::Ready(micro_opt) = self.micro_rx.poll_recv(cx) {
+                    match micro_opt {
+                        Some(micro) => {
+                            self.handle_microtask(micro);
+                            self.drain_microtasks();
+                        }
+                        None => {
+                            unreachable!("Coordinator retains micro_tx so micro_rx never closes")
                         }
                     }
+                    return Poll::Ready(());
                 }
-                Some(join_res) = self.join_set.join_next(), if !self.join_set.is_empty() => {
-                    self.handle_join_result(join_res);
-                }
-                _ = Self::poll_drain_sleep(&mut self.drain_sleep), if self.drain_sleep.is_some() => {
-                    self.drain_sleep = None;
-                    if let Some(ref mut d) = self.dial {
-                        d.clear_on_stop();
+
+                if let Poll::Ready(res_opt) = Self::poll_dial(cx, &mut self.dial) {
+                    if let Some(res) = res_opt {
+                        self.handle_dial_result(res);
                     }
-                    self.engine.begin_force_stop();
+                    return Poll::Ready(());
+                }
+
+                if let Poll::Ready(Some(join_res)) = self.join_set.poll_join_next(cx) {
+                    self.handle_join_result(join_res);
+                    return Poll::Ready(());
+                }
+
+                if self.drain_sleep.poll_unpin(cx).is_ready() {
+                    self.begin_force_stop();
                     self.cancel_token.cancel();
+                    return Poll::Ready(());
                 }
-                evt_opt = self.event_rx.recv() => {
-                    let Some(evt) = evt_opt else {
-                        unreachable!("Coordinator retains event_tx so event_rx never closes");
-                    };
-                    self.handle_event(evt);
+
+                if let Poll::Ready(Some(event)) = self.event_rx.poll_recv(cx) {
+                    self.handle_event(event);
+                    return Poll::Ready(());
                 }
-            }
+
+                Poll::Pending
+            })
+            .await;
         }
 
         self.engine.finish_stop();
@@ -590,21 +584,27 @@ impl<W: TaskWorkflow> Coordinator<W> {
         }
     }
 
-    async fn poll_dial(dial: &mut Option<DialDriver>) -> Option<DialEvent> {
-        let d = dial.as_mut()?;
-        let has_in_flight = !d.in_flight.is_empty();
-        let has_sleep = d.retry_sleep.is_some();
-        tokio::select! {
-            Some(res) = d.in_flight.next(), if has_in_flight => Some(DialEvent::Dialed(res)),
-            () = Self::poll_drain_sleep(&mut d.retry_sleep), if has_sleep => Some(DialEvent::RetryReady),
-            else => None,
+    fn begin_force_stop(&mut self) {
+        self.drain_sleep.reset();
+        if let Some(ref mut d) = self.dial {
+            d.clear_on_stop();
         }
+        self.engine.begin_force_stop();
     }
 
-    async fn poll_drain_sleep(sleep_opt: &mut Option<Pin<Box<Sleep>>>) {
-        if let Some(sleep) = sleep_opt.as_mut() {
-            sleep.as_mut().await;
+    fn poll_dial(
+        cx: &mut Context,
+        dial: &mut Option<DialDriver>,
+    ) -> Poll<Option<Result<PooledTransport, TunnelError>>> {
+        if let Some(d) = dial.as_mut() {
+            if let Poll::Ready(Some(res)) = d.in_flight.poll_next_unpin(cx) {
+                return Poll::Ready(Some(res));
+            }
+            if d.retry_sleep.poll_unpin(cx).is_ready() {
+                return Poll::Ready(None);
+            }
         }
+        Poll::Pending
     }
 
     fn replenish_dials_if_needed(&mut self) {
@@ -627,7 +627,7 @@ impl<W: TaskWorkflow> Coordinator<W> {
             Ok(transport) => {
                 d.backoff = d.cfg.backoff_base;
                 d.next_retry_at = Instant::now();
-                d.retry_sleep = None;
+                d.retry_sleep.reset();
                 let _ = self.dispatch_transport(transport);
             }
             Err(err) => {
@@ -640,7 +640,8 @@ impl<W: TaskWorkflow> Coordinator<W> {
                 };
                 d.next_retry_at = Instant::now() + d.backoff;
                 d.backoff = (d.backoff * 2).min(max_backoff);
-                d.retry_sleep = Some(Box::pin(tokio::time::sleep_until(d.next_retry_at.into())));
+                d.retry_sleep
+                    .set(|| tokio::time::sleep_until(d.next_retry_at.into()));
             }
         }
     }
@@ -741,7 +742,7 @@ impl<W: TaskWorkflow> Coordinator<W> {
             }
         }
         if self.join_set.is_empty() {
-            self.drain_sleep = None;
+            self.drain_sleep.reset();
         }
     }
 
@@ -895,9 +896,9 @@ impl<W: TaskWorkflow> Coordinator<W> {
                     d.clear_on_stop();
                 }
                 let phase = self.engine.begin_graceful_stop();
-                if matches!(phase, TunnelPhase::Draining) && self.drain_sleep.is_none() {
-                    self.drain_sleep =
-                        Some(Box::pin(tokio::time::sleep(self.config.drain_timeout)));
+                if matches!(phase, TunnelPhase::Draining) && self.drain_sleep.is_empty() {
+                    self.drain_sleep
+                        .set(|| tokio::time::sleep(self.config.drain_timeout));
                 }
                 let _ = reply.send(phase);
             }
