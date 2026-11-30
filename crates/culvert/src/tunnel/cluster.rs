@@ -7,28 +7,22 @@
 //! All comments and docstrings must be in English.
 
 use crate::config::model::{PortMappingConfig, TunnelConfig, TunnelMode};
-use crate::consts::{
-    DEFAULT_RELAY_DRAIN_TIMEOUT, POOL_BACKOFF_ACTIVE_WAITERS_MAX, POOL_BACKOFF_BASE,
-    REVERSE_CONTROL_TARGET_HOST, ReverseTiming,
-};
+use crate::consts::{DEFAULT_RELAY_DRAIN_TIMEOUT, REVERSE_CONTROL_TARGET_HOST, ReverseTiming};
 use crate::core::coordinator::{Coordinator, CoordinatorHandle};
 use crate::core::error::TunnelError;
 use crate::core::state::CoordinatorConfig;
 use crate::dialer::endpoint::EndpointContext;
-use crate::frontend::{AcceptBackoff, Frontend, FrontendOutput};
+use crate::frontend::{AcceptBackoff, Frontend};
 use crate::io::addr::{L4Protocol, MappingSpec, TargetAddr};
 use crate::transport::{TransportConnector, TransportRegistry};
 use crate::tunnel::forward::{ForwardInput, ForwardWorkflow};
 use crate::tunnel::reverse::{
-    PrewarmSignal, ReverseClientConfig, ReverseClientInput, ReverseClientRunner,
-    ReverseClientWorkflow, ReverseReadyNotifier,
+    PrewarmReplenisher, ReverseClientConfig, ReverseClientRunner, ReverseClientWorkflow,
+    ReverseReadyNotifier,
 };
-use reusable_future::ReusableFutureRef;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 /// Shared reverse inbound pool runner feeding pre-warmed connections for all reverse mappings
@@ -73,52 +67,24 @@ impl SharedReversePoolRunner {
         )];
         let dummy_target = TargetAddr::Domain(REVERSE_CONTROL_TARGET_HOST.to_string(), 0);
         let active_generation = Arc::new(AtomicU64::new(1));
-        let (replenish_tx, mut replenish_rx) = mpsc::unbounded_channel();
-        let mut backoff = POOL_BACKOFF_BASE;
-
-        for _ in 0..size {
-            let _ = coord
-                .assign(ReverseClientInput::Prewarmed {
-                    listen_targets: listen_targets.clone(),
-                    default_target: dummy_target.clone(),
-                    default_protocol: L4Protocol::Tcp,
-                    tunnel_id: Some(self.tunnel_id.clone()),
-                    replenish_tx: replenish_tx.clone(),
-                    generation: 1,
-                    active_generation: Arc::clone(&active_generation),
-                })
-                .await;
-        }
+        let mut replenisher = PrewarmReplenisher::new(
+            coord.clone(),
+            listen_targets,
+            dummy_target,
+            L4Protocol::Tcp,
+            Some(self.tunnel_id.clone()),
+            1,
+            Arc::clone(&active_generation),
+        );
+        replenisher.prime(size).await;
 
         loop {
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => break,
-                Some(sig) = replenish_rx.recv() => {
-                    match sig {
-                        PrewarmSignal::Consumed | PrewarmSignal::RetryImmediately => {
-                            backoff = POOL_BACKOFF_BASE;
-                        }
-                        PrewarmSignal::FailedDial => {
-                            tokio::select! {
-                                _ = cancel_token.cancelled() => break,
-                                _ = tokio::time::sleep(backoff) => {}
-                            }
-                            backoff = (backoff * 2).min(POOL_BACKOFF_ACTIVE_WAITERS_MAX);
-                        }
-                    }
-                    if !cancel_token.is_cancelled() {
-                        let _ = coord
-                            .assign(ReverseClientInput::Prewarmed {
-                                listen_targets: listen_targets.clone(),
-                                default_target: dummy_target.clone(),
-                                default_protocol: L4Protocol::Tcp,
-                                tunnel_id: Some(self.tunnel_id.clone()),
-                                replenish_tx: replenish_tx.clone(),
-                                generation: 1,
-                                active_generation: Arc::clone(&active_generation),
-                            })
-                            .await;
+                keep_going = replenisher.step(&cancel_token) => {
+                    if !keep_going {
+                        break;
                     }
                 }
             }
@@ -202,8 +168,7 @@ impl TunnelCluster {
             None
         };
 
-        let cluster_cancel = cancel_token.child_token();
-        let mut workers: JoinSet<Result<(), TunnelError>> = JoinSet::new();
+        let mut workers = crate::common::WorkerGroup::new(cancel_token, false);
 
         if let Some(ref conn) = rev_connector
             && let Some(pool_size) = rev_pool_size
@@ -218,8 +183,7 @@ impl TunnelCluster {
                 udp_idle_timeout: default_udp_idle,
                 ready: Arc::clone(ready),
             };
-            let pool_tok = cluster_cancel.child_token();
-            workers.spawn(async move { pool_runner.run(pool_tok).await });
+            workers.spawn(|pool_tok| async move { pool_runner.run(pool_tok).await });
         }
 
         let shared_fwd_handle = shared_fwd_coord.as_ref().map(|(h, _)| h.clone());
@@ -250,8 +214,7 @@ impl TunnelCluster {
                         L4Protocol::Udp => udp_idle_timeout.unwrap_or(default_udp_idle),
                     };
                     let coord_clone = coord.clone();
-                    let tok = cluster_cancel.child_token();
-                    workers.spawn(async move {
+                    workers.spawn(|tok| async move {
                         Self::run_forward_frontend(
                             fe,
                             target_parsed,
@@ -288,8 +251,7 @@ impl TunnelCluster {
                     if let Some(ref ready) = reverse_ready {
                         runner = runner.with_shared_pool(Arc::clone(ready));
                     }
-                    let tok = cluster_cancel.child_token();
-                    workers.spawn(async move {
+                    workers.spawn(|tok| async move {
                         let _ = runner.run(tok).await?;
                         Ok(())
                     });
@@ -297,59 +259,14 @@ impl TunnelCluster {
             }
         }
 
-        let mut exit_err: Option<TunnelError> = None;
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => break,
-                res = workers.join_next(), if !workers.is_empty() => {
-                    match res {
-                        Some(Ok(Err(TunnelError::Shutdown))) => {
-                            if workers.is_empty() {
-                                break;
-                            }
-                        }
-                        Some(Ok(Err(err))) => {
-                            if !cancel_token.is_cancelled() {
-                                if exit_err.is_none() {
-                                    exit_err = Some(err);
-                                }
-                                break;
-                            }
-                        }
-                        Some(Err(join_err)) => {
-                            if !cancel_token.is_cancelled() && exit_err.is_none() {
-                                exit_err = Some(TunnelError::Internal(format!(
-                                    "cluster worker terminated: {join_err}"
-                                )));
-                                break;
-                            }
-                        }
-                        Some(Ok(Ok(()))) => {
-                            if workers.is_empty() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        cluster_cancel.cancel();
-        while workers.join_next().await.is_some() {}
+        let wait_res = workers.wait().await;
 
         if let Some((coord, join)) = shared_fwd_coord {
             let _ = coord.graceful_stop().await;
             let _ = join.await;
         }
 
-        if let Some(err) = exit_err
-            && !matches!(err, TunnelError::Shutdown)
-        {
-            return Err(err);
-        }
-        Ok(())
+        wait_res
     }
 
     async fn run_forward_frontend(
@@ -360,14 +277,11 @@ impl TunnelCluster {
         coord: CoordinatorHandle<ForwardWorkflow>,
         shutdown_token: CancellationToken,
     ) -> Result<(), TunnelError> {
-        let mut accept_slot: ReusableFutureRef<'static, FrontendOutput> =
-            ReusableFutureRef::default();
-        let mut accept_backoff = crate::frontend::AcceptBackoff::default();
+        let mut accept_backoff = AcceptBackoff::default();
 
         let accept_res: Result<(), TunnelError> = loop {
             match AcceptBackoff::next_frontend_accept(
                 &mut *frontend,
-                &mut accept_slot,
                 &mut accept_backoff,
                 &shutdown_token,
                 "Forward frontend",
@@ -391,7 +305,6 @@ impl TunnelCluster {
             }
         };
 
-        accept_slot.reset();
         frontend.shutdown().await;
         accept_res
     }

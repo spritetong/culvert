@@ -37,14 +37,11 @@ use crate::transport::h3::stream::{H3TunnelStream, QuinnTunnelStream};
 use crate::transport::{
     ACCEPTED_STREAM_QUEUE_SIZE, AcceptOutput, StreamMetadata, TargetAddr, TransportListener,
 };
-use reusable_future::ReusableFutureRef;
-
-type H3StreamReceiver =
-    Arc<tokio::sync::Mutex<mpsc::Receiver<(Box<dyn TunnelStream>, StreamMetadata)>>>;
+use std::task::{Context, Poll};
 
 /// HTTP/3 and QUIC transport listener.
 pub struct H3Listener {
-    rx_streams: H3StreamReceiver,
+    rx_streams: mpsc::Receiver<(Box<dyn TunnelStream>, StreamMetadata)>,
     cancel_token: CancellationToken,
     server_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -279,7 +276,7 @@ impl H3Listener {
         );
 
         Ok(Self {
-            rx_streams: Arc::new(tokio::sync::Mutex::new(rx_streams)),
+            rx_streams,
             cancel_token,
             server_task: Some(server_task),
         })
@@ -748,27 +745,14 @@ impl H3Listener {
 }
 
 impl TransportListener for H3Listener {
-    fn accept(&mut self, slot: &mut ReusableFutureRef<'static, AcceptOutput>) {
-        if !slot.is_empty() {
-            return;
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<AcceptOutput> {
+        if self.cancel_token.is_cancelled() {
+            return Poll::Ready(Err(TunnelError::Shutdown));
         }
-
-        let rx = Arc::clone(&self.rx_streams);
-        let cancel = self.cancel_token.clone();
-
-        slot.set(move || async move {
-            let Some(mut guard) = rx.lock().cancel_with(&cancel).await else {
-                return Err(TunnelError::Shutdown);
-            };
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(TunnelError::Shutdown),
-                item = guard.recv() => match item {
-                    Some((stream, meta)) => Ok((IoChannel::from_boxed_stream(stream), meta)),
-                    None => Err(TunnelError::Shutdown),
-                },
-            }
-        });
+        match std::task::ready!(self.rx_streams.poll_recv(cx)) {
+            Some((stream, meta)) => Poll::Ready(Ok((IoChannel::from_boxed_stream(stream), meta))),
+            None => Poll::Ready(Err(TunnelError::Shutdown)),
+        }
     }
 
     fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()> {

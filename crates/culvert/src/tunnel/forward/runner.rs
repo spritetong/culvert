@@ -8,10 +8,9 @@
 use crate::core::coordinator::{Coordinator, CoordinatorSummary};
 use crate::core::error::TunnelError;
 use crate::core::state::CoordinatorConfig;
-use crate::frontend::{AcceptBackoff, Frontend, FrontendOutput};
+use crate::frontend::{AcceptBackoff, Frontend};
 use crate::io::addr::{L4Protocol, TargetAddr};
 use crate::tunnel::forward::workflow::{ForwardInput, ForwardWorkflow};
-use reusable_future::ReusableFutureRef;
 use tokio_util::sync::CancellationToken;
 
 /// Runs a single forward mapping using the unified `Coordinator` + `IoTask` stack.
@@ -62,14 +61,11 @@ impl ForwardRunner {
             let _ = coord.prewarm(self.prewarm_tasks).await;
         }
 
-        let mut accept_slot: ReusableFutureRef<'static, FrontendOutput> =
-            ReusableFutureRef::default();
         let mut accept_backoff = AcceptBackoff::default();
 
         let accept_res: Result<(), TunnelError> = loop {
             match AcceptBackoff::next_frontend_accept(
                 &mut *self.frontend,
-                &mut accept_slot,
                 &mut accept_backoff,
                 &shutdown_token,
                 "Forward frontend",
@@ -89,7 +85,6 @@ impl ForwardRunner {
             }
         };
 
-        accept_slot.reset();
         self.frontend.shutdown().await;
 
         let _ = coord.graceful_stop().await;

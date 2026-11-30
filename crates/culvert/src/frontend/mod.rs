@@ -11,10 +11,11 @@ use crate::io::channel::IoChannel;
 use crate::io::error::TunnelError;
 use crate::io::stream::BoxFuture;
 use ahash::AHashMap;
+use futures_util::FutureExt;
 use parking_lot::RwLock;
-use reusable_future::ReusableFutureRef;
 use std::io;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -32,9 +33,13 @@ pub type FrontendOutput = Result<FrontendAccept, TunnelError>;
 /// Core-facing frontend abstraction. Implementations own their listener socket
 /// and decide what I/O shape they yield.
 pub trait Frontend: Send {
-    /// Installs the next accept into `slot`. Callers keep `slot` outside the
-    /// `select!` loop so an in-flight accept survives other branches winning.
-    fn accept(&mut self, slot: &mut ReusableFutureRef<'static, FrontendOutput>);
+    /// Polls for the next accepted connection or datagram flow.
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<FrontendOutput>;
+
+    /// Single-shot accept helper driving `poll_accept`.
+    fn accept_one(&mut self) -> BoxFuture<'_, FrontendOutput> {
+        Box::pin(std::future::poll_fn(|cx| self.poll_accept(cx)))
+    }
 
     fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()>;
 }
@@ -167,45 +172,48 @@ impl AcceptBackoff {
     /// recoverable accept errors and failing fast on unrecoverable errors.
     pub(crate) async fn next_frontend_accept(
         frontend: &mut dyn Frontend,
-        accept_slot: &mut ReusableFutureRef<'static, FrontendOutput>,
         backoff: &mut Self,
         shutdown_token: &CancellationToken,
         label: &str,
     ) -> Result<Option<FrontendAccept>, TunnelError> {
-        loop {
-            if accept_slot.is_empty() {
-                frontend.accept(accept_slot);
-            }
+        let cancelled = shutdown_token.clone().cancelled_owned();
+        tokio::pin!(cancelled);
 
-            tokio::select! {
-                biased;
-                _ = shutdown_token.cancelled() => return Ok(None),
-                accept_res = &mut *accept_slot => {
-                    match accept_res {
-                        Ok(accepted) => {
-                            backoff.reset();
-                            return Ok(Some(accepted));
-                        }
-                        Err(TunnelError::Shutdown) => return Ok(None),
-                        Err(err) if shutdown_token.is_cancelled() => {
-                            tracing::debug!(error = %err, "{label} accept ended during shutdown");
-                            return Ok(None);
-                        }
-                        Err(err) if Self::is_unrecoverable_accept_error(&err) => {
-                            tracing::error!(error = %err, "{label} accept hit unrecoverable error");
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            let delay = backoff.next_delay();
-                            tracing::warn!(
-                                error = %err,
-                                backoff = ?delay,
-                                "{label} accept failed; backing off before retry"
-                            );
-                            if !backoff.sleep_cancel(delay, shutdown_token).await {
-                                return Ok(None);
-                            }
-                        }
+        loop {
+            let accept_res = std::future::poll_fn(|cx| {
+                if cancelled.as_mut().poll_unpin(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                frontend.poll_accept(cx).map(Some)
+            })
+            .await;
+
+            let Some(res) = accept_res else {
+                return Ok(None);
+            };
+            match res {
+                Ok(accepted) => {
+                    backoff.reset();
+                    return Ok(Some(accepted));
+                }
+                Err(TunnelError::Shutdown) => return Ok(None),
+                Err(err) if shutdown_token.is_cancelled() => {
+                    tracing::debug!(error = %err, "{label} accept ended during shutdown");
+                    return Ok(None);
+                }
+                Err(err) if Self::is_unrecoverable_accept_error(&err) => {
+                    tracing::error!(error = %err, "{label} accept hit unrecoverable error");
+                    return Err(err);
+                }
+                Err(err) => {
+                    let delay = backoff.next_delay();
+                    tracing::warn!(
+                        error = %err,
+                        backoff = ?delay,
+                        "{label} accept failed; backing off before retry"
+                    );
+                    if !backoff.sleep_cancel(delay, shutdown_token).await {
+                        return Ok(None);
                     }
                 }
             }

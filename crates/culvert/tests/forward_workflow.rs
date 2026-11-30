@@ -18,37 +18,31 @@ use culvert::io::channel::IoChannel;
 use culvert::relay::RelayCounters;
 use culvert::transport::TransportConnector;
 use culvert::tunnel::forward::{ForwardRunner, ForwardWorkflow};
-use reusable_future::ReusableFutureRef;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 struct ChannelFrontend {
-    rx: Arc<tokio::sync::Mutex<mpsc::Receiver<FrontendOutput>>>,
+    rx: mpsc::Receiver<FrontendOutput>,
 }
 
 impl ChannelFrontend {
     fn new() -> (Self, mpsc::Sender<FrontendOutput>) {
         let (tx, rx) = mpsc::channel(32);
-        (
-            Self {
-                rx: Arc::new(tokio::sync::Mutex::new(rx)),
-            },
-            tx,
-        )
+        (Self { rx }, tx)
     }
 }
 
 impl Frontend for ChannelFrontend {
-    fn accept(&mut self, slot: &mut ReusableFutureRef<'static, FrontendOutput>) {
-        let rx = Arc::clone(&self.rx);
-        slot.set(|| async move {
-            let mut guard = rx.lock().await;
-            guard.recv().await.unwrap_or(Err(TunnelError::Shutdown))
-        });
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<FrontendOutput> {
+        match std::task::ready!(self.rx.poll_recv(cx)) {
+            Some(item) => Poll::Ready(item),
+            None => Poll::Ready(Err(TunnelError::Shutdown)),
+        }
     }
 
     fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()> {
@@ -1296,19 +1290,12 @@ async fn forward_runner_accept_backoff_bounds_retries_and_exits_on_fatal() {
     }
 
     impl Frontend for ErrorFrontend {
-        fn accept(&mut self, slot: &mut ReusableFutureRef<'static, FrontendOutput>) {
-            if !slot.is_empty() {
-                return;
-            }
-            let attempts = Arc::clone(&self.attempts);
-            let kind = self.err_kind;
-            slot.set(move || async move {
-                attempts.fetch_add(1, Ordering::AcqRel);
-                Err(TunnelError::Io(std::io::Error::new(
-                    kind,
-                    "simulated frontend accept error",
-                )))
-            });
+        fn poll_accept(&mut self, _cx: &mut Context<'_>) -> Poll<FrontendOutput> {
+            self.attempts.fetch_add(1, Ordering::AcqRel);
+            Poll::Ready(Err(TunnelError::Io(std::io::Error::new(
+                self.err_kind,
+                "simulated frontend accept error",
+            ))))
         }
 
         fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()> {

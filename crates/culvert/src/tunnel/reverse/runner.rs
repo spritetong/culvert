@@ -8,12 +8,11 @@
 use crate::core::coordinator::{Coordinator, CoordinatorHandle, CoordinatorSummary};
 use crate::core::error::TunnelError;
 use crate::core::state::CoordinatorConfig;
-use crate::frontend::{AcceptBackoff, Frontend, FrontendOutput};
+use crate::frontend::{AcceptBackoff, Frontend};
 use crate::io::addr::{L4Protocol, TargetAddr};
 use crate::tunnel::reverse::visitor::{
     ReverseSignaler, ReverseVisitorInput, ReverseVisitorWorkflow,
 };
-use reusable_future::ReusableFutureRef;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -129,14 +128,11 @@ impl ReverseServerRunner {
             } => (coord, coord_join, signaler, relay_idle_timeout),
         };
 
-        let mut accept_slot: ReusableFutureRef<'static, FrontendOutput> =
-            ReusableFutureRef::default();
         let mut accept_backoff = AcceptBackoff::default();
 
         let accept_res: Result<(), TunnelError> = loop {
             match AcceptBackoff::next_frontend_accept(
                 &mut *self.frontend,
-                &mut accept_slot,
                 &mut accept_backoff,
                 &shutdown_token,
                 "Reverse visitor",
@@ -162,7 +158,6 @@ impl ReverseServerRunner {
             }
         };
 
-        accept_slot.reset();
         self.frontend.shutdown().await;
 
         if let Some(join) = coord_join {

@@ -36,7 +36,6 @@ use crate::transport::{
     ACCEPTED_STREAM_QUEUE_SIZE, AcceptOutput, TargetAddr, TransportConnector, TransportDriver,
     TransportListener,
 };
-use reusable_future::ReusableFutureRef;
 
 type AcceptedResult = AcceptOutput;
 
@@ -159,7 +158,7 @@ impl TransportDriver for UdsTransportDriver {
 
 pub struct UdsListener {
     cancel_token: CancellationToken,
-    incoming_rx: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<AcceptedResult>>>>,
+    incoming_rx: Option<mpsc::Receiver<AcceptedResult>>,
     server_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -399,7 +398,7 @@ impl UdsListener {
 
         Ok(Self {
             cancel_token,
-            incoming_rx: Some(Arc::new(tokio::sync::Mutex::new(rx))),
+            incoming_rx: Some(rx),
             server_task: Some(task),
         })
     }
@@ -415,27 +414,17 @@ impl UdsListener {
 }
 
 impl TransportListener for UdsListener {
-    fn accept(&mut self, slot: &mut ReusableFutureRef<'static, AcceptOutput>) {
-        if !slot.is_empty() {
-            return;
+    fn poll_accept(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<AcceptOutput> {
+        if self.cancel_token.is_cancelled() {
+            return std::task::Poll::Ready(Err(TunnelError::Shutdown));
         }
-
-        let Some(rx_arc) = self.incoming_rx.as_ref().map(Arc::clone) else {
-            slot.set(|| async move { Err(TunnelError::Shutdown) });
-            return;
+        let Some(rx) = self.incoming_rx.as_mut() else {
+            return std::task::Poll::Ready(Err(TunnelError::Shutdown));
         };
-        let cancel = self.cancel_token.clone();
-
-        slot.set(move || async move {
-            let Some(mut guard) = rx_arc.lock().cancel_with(&cancel).await else {
-                return Err(TunnelError::Shutdown);
-            };
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(TunnelError::Shutdown),
-                item = guard.recv() => item.unwrap_or(Err(TunnelError::Shutdown)),
-            }
-        });
+        match std::task::ready!(rx.poll_recv(cx)) {
+            Some(item) => std::task::Poll::Ready(item),
+            None => std::task::Poll::Ready(Err(TunnelError::Shutdown)),
+        }
     }
 
     fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()> {

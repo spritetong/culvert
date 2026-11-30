@@ -12,7 +12,7 @@ use crate::io::channel::IoChannel;
 use crate::io::error::TunnelError;
 use crate::io::stream::BoxFuture;
 use crate::platform::GenericListener;
-use reusable_future::ReusableFutureRef;
+use std::task::{Context, Poll};
 
 /// The only registered frontend factory today.
 pub struct TcpFrontendFactory;
@@ -38,18 +38,12 @@ pub struct TcpFrontend {
 }
 
 impl Frontend for TcpFrontend {
-    fn accept(&mut self, slot: &mut ReusableFutureRef<'static, FrontendOutput>) {
-        if !slot.is_empty() {
-            return;
-        }
-        let listener = self.listener.clone();
-        slot.set(move || async move {
-            let (stream, peer) = listener.accept_owned().await?;
-            Ok(FrontendAccept {
-                channel: IoChannel::from_boxed_stream(stream),
-                peer,
-            })
-        });
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<FrontendOutput> {
+        let (stream, peer) = std::task::ready!(self.listener.poll_accept(cx))?;
+        Poll::Ready(Ok(FrontendAccept {
+            channel: IoChannel::from_boxed_stream(stream),
+            peer,
+        }))
     }
 
     fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()> {

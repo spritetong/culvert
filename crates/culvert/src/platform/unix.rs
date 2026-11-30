@@ -150,11 +150,19 @@ impl PlatformUdsListener {
         })
     }
 
+    /// Polls for an incoming connection on the Unix domain socket.
+    pub fn poll_accept(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<(Box<dyn TunnelStream>, String)>> {
+        let (stream, _addr) = std::task::ready!(self.listener.poll_accept(cx))?;
+        let boxed: Box<dyn TunnelStream> = Box::new(BufferedTlsStream::new(stream));
+        std::task::Poll::Ready(Ok((boxed, "uds".to_string())))
+    }
+
     /// Asynchronously accepts an incoming connection from the Unix domain socket.
     pub async fn accept(&mut self) -> io::Result<(Box<dyn TunnelStream>, String)> {
-        let (stream, _addr) = self.listener.accept().await?;
-        let boxed: Box<dyn TunnelStream> = Box::new(BufferedTlsStream::new(stream));
-        Ok((boxed, "uds".to_string()))
+        std::future::poll_fn(|cx| self.poll_accept(cx)).await
     }
 }
 

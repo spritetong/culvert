@@ -11,8 +11,8 @@ pub mod runner;
 pub mod visitor;
 
 pub use client::{
-    PrewarmSignal, ReverseClientConfig, ReverseClientInput, ReverseClientRunner,
-    ReverseClientWorkflow, ReverseReadyNotifier,
+    PrewarmReplenisher, PrewarmSignal, ReverseClientConfig, ReverseClientInput,
+    ReverseClientRunner, ReverseClientWorkflow, ReverseReadyNotifier,
 };
 pub use runner::ReverseServerRunner;
 pub use visitor::{ReverseSignaler, ReverseVisitorInput, ReverseVisitorWorkflow};

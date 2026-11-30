@@ -6,13 +6,15 @@
 //! worker execution built on `Coordinator`, `IoTask`, and `ChannelRelay`.
 //! All comments and docstrings must be in English.
 
+use crate::common::CancellationTokenExt;
 use crate::consts::{
     ACTIVATE_STREAM_ACK, DEFAULT_REVERSE_BACKOFF_INITIAL, DEFAULT_REVERSE_BACKOFF_MAX,
     DEFAULT_REVERSE_PROMOTE_WAIT, POOL_BACKOFF_ACTIVE_WAITERS_MAX, POOL_BACKOFF_BASE,
     REVERSE_BACKOFF_RESET_THRESHOLD, REVERSE_CONTROL_TARGET_HOST, ReverseTiming,
 };
 use crate::control::{
-    ControlMessage, SignalingChannel, SignalingConfig, SignalingRouter, SignalingSink,
+    ControlMessage, SignalingChannel, SignalingConfig, SignalingReceiver, SignalingRouter,
+    SignalingSink,
 };
 use crate::core::coordinator::{Coordinator, CoordinatorHandle, CoordinatorSummary};
 use crate::core::error::TaskError;
@@ -26,6 +28,7 @@ use crate::transport::TransportConnector;
 use parking_lot::RwLock;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
@@ -75,6 +78,95 @@ pub enum PrewarmSignal {
     Consumed,
     FailedDial,
     RetryImmediately,
+}
+
+/// Manages reverse pre-warmed worker replenishment and exponential dial backoff
+/// for a single coordinator generation.
+pub struct PrewarmReplenisher {
+    coord: CoordinatorHandle<ReverseClientWorkflow>,
+    listen_targets: Vec<TargetAddr>,
+    default_target: TargetAddr,
+    default_protocol: L4Protocol,
+    tunnel_id: Option<String>,
+    generation: u64,
+    active_generation: Arc<AtomicU64>,
+    tx: mpsc::UnboundedSender<PrewarmSignal>,
+    rx: mpsc::UnboundedReceiver<PrewarmSignal>,
+    backoff: Duration,
+}
+
+impl PrewarmReplenisher {
+    /// Creates a new `PrewarmReplenisher` bound to `generation`.
+    pub fn new(
+        coord: CoordinatorHandle<ReverseClientWorkflow>,
+        listen_targets: Vec<TargetAddr>,
+        default_target: TargetAddr,
+        default_protocol: L4Protocol,
+        tunnel_id: Option<String>,
+        generation: u64,
+        active_generation: Arc<AtomicU64>,
+    ) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            coord,
+            listen_targets,
+            default_target,
+            default_protocol,
+            tunnel_id,
+            generation,
+            active_generation,
+            tx,
+            rx,
+            backoff: POOL_BACKOFF_BASE,
+        }
+    }
+
+    /// Dispatches one pre-warmed worker assignment to the coordinator.
+    pub async fn dispatch_one(&self) -> Result<(), TaskError> {
+        let _ = self
+            .coord
+            .assign(ReverseClientInput::Prewarmed {
+                listen_targets: self.listen_targets.clone(),
+                default_target: self.default_target.clone(),
+                default_protocol: self.default_protocol,
+                tunnel_id: self.tunnel_id.clone(),
+                replenish_tx: self.tx.clone(),
+                generation: self.generation,
+                active_generation: Arc::clone(&self.active_generation),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Seeds initial `count` pre-warmed worker slots.
+    pub async fn prime(&self, count: usize) {
+        for _ in 0..count {
+            let _ = self.dispatch_one().await;
+        }
+    }
+
+    /// Waits for one replenishment signal, applies backoff on dial failure,
+    /// and dispatches a replacement slot unless cancelled or disconnected.
+    pub async fn step(&mut self, cancel_token: &CancellationToken) -> bool {
+        let Some(sig) = self.rx.recv().await else {
+            return false;
+        };
+        match sig {
+            PrewarmSignal::Consumed | PrewarmSignal::RetryImmediately => {
+                self.backoff = POOL_BACKOFF_BASE;
+            }
+            PrewarmSignal::FailedDial => {
+                if !cancel_token.sleep_or_cancel(self.backoff).await {
+                    return false;
+                }
+                self.backoff = (self.backoff * 2).min(POOL_BACKOFF_ACTIVE_WAITERS_MAX);
+            }
+        }
+        if !cancel_token.is_cancelled() {
+            let _ = self.dispatch_one().await;
+        }
+        true
+    }
 }
 
 struct SignalingAttachmentInner {
@@ -426,6 +518,17 @@ pub struct ReverseClientConfig {
     pub drain_timeout: Duration,
 }
 
+/// Outcome of dialing a reverse control connection and completing `RegisterReverse`.
+enum ControlRegistration {
+    Ready {
+        ctrl_cancel: CancellationToken,
+        router: SignalingRouter,
+        sig_rx: SignalingReceiver,
+    },
+    RetryBackoff,
+    Shutdown,
+}
+
 /// Supervised Reverse tunnel client runner coordinating control signaling, pre-warmed
 /// workers, and on-demand sessions under one `Coordinator`.
 pub struct ReverseClientRunner {
@@ -501,80 +604,34 @@ impl ReverseClientRunner {
         };
 
         let mut backoff = DEFAULT_REVERSE_BACKOFF_INITIAL;
-        let active_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let active_generation = Arc::new(AtomicU64::new(0));
 
         while !shutdown_token.is_cancelled() {
-            let ctrl_stream = tokio::select! {
-                biased;
-                _ = shutdown_token.cancelled() => break,
-                res = self.connector.connect(&dummy_target, None) => match res {
-                    Ok(ch) => match ch.into_stream() {
-                        Ok(s) => s,
-                        Err(_) => break,
-                    },
-                    Err(err) => {
-                        tracing::debug!(error = %err, "reverse control dial failed; backing off");
-                        tokio::select! {
-                            _ = shutdown_token.cancelled() => break,
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                        backoff = (backoff * 2).min(DEFAULT_REVERSE_BACKOFF_MAX);
-                        continue;
+            let (ctrl_cancel, router, sig_rx) = match self
+                .dial_and_register(&dummy_target, sig_config, &shutdown_token)
+                .await
+            {
+                ControlRegistration::Ready {
+                    ctrl_cancel,
+                    router,
+                    sig_rx,
+                } => (ctrl_cancel, router, sig_rx),
+                ControlRegistration::RetryBackoff => {
+                    if !shutdown_token.sleep_or_cancel(backoff).await {
+                        break;
                     }
+                    backoff = (backoff * 2).min(DEFAULT_REVERSE_BACKOFF_MAX);
+                    continue;
                 }
+                ControlRegistration::Shutdown => break,
             };
-
-            let ctrl_cancel = shutdown_token.child_token();
-            let (signaling, mut sig_rx) =
-                SignalingChannel::spawn(ctrl_stream, sig_config, ctrl_cancel.clone());
-            let router = SignalingRouter::new(signaling);
-
-            let reg_msg = ControlMessage::RegisterReverse {
-                listen_addr: self.config.listen_addr.clone(),
-                target_addr: self.config.target_addr.clone(),
-                pool_size: ReverseTiming::clamp_pool_size(self.config.pool_size),
-                protocol: self.config.protocol,
-                tunnel_id: self.config.tunnel_id.clone(),
-            };
-
-            if router.send(reg_msg).await.is_err() {
-                ctrl_cancel.cancel();
-                tokio::select! {
-                    _ = shutdown_token.cancelled() => break,
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(DEFAULT_REVERSE_BACKOFF_MAX);
-                continue;
-            }
-
-            let ack_ok = tokio::select! {
-                biased;
-                _ = shutdown_token.cancelled() => break,
-                res = tokio::time::timeout(self.config.idle_timeout, sig_rx.recv()) => {
-                    matches!(
-                        res,
-                        Ok(Some(Ok(ControlMessage::RegisterAck { success: true, .. })))
-                    )
-                }
-            };
-
-            if !ack_ok {
-                ctrl_cancel.cancel();
-                tokio::select! {
-                    _ = shutdown_token.cancelled() => break,
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(DEFAULT_REVERSE_BACKOFF_MAX);
-                continue;
-            }
 
             if let Some(ref notifier) = self.ready_notifier {
                 notifier.mark_ready();
             }
 
             let loop_start = Instant::now();
-            let generation =
-                active_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            let generation = active_generation.fetch_add(1, Ordering::AcqRel) + 1;
             attachment.set(
                 generation,
                 router.clone(),
@@ -582,105 +639,46 @@ impl ReverseClientRunner {
                 sig_config,
                 ctrl_cancel.clone(),
             );
-            let (replenish_tx, mut replenish_rx) = mpsc::unbounded_channel();
-            let mut prewarm_backoff = POOL_BACKOFF_BASE;
 
-            for _ in 0..pool_workers {
-                let _ = Self::dispatch_prewarm(
-                    &coord,
-                    &listen_targets,
-                    &target_parsed,
+            let mut replenisher = (pool_workers > 0).then(|| {
+                PrewarmReplenisher::new(
+                    coord.clone(),
+                    listen_targets.clone(),
+                    target_parsed.clone(),
                     self.config.protocol,
                     self.config.tunnel_id.clone(),
-                    &replenish_tx,
                     generation,
-                    &active_generation,
+                    Arc::clone(&active_generation),
                 )
-                .await;
+            });
+            if let Some(ref rep) = replenisher {
+                rep.prime(pool_workers).await;
             }
 
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_token.cancelled() => break,
-                    Some(sig) = replenish_rx.recv(), if pool_workers > 0 => {
-                        match sig {
-                            PrewarmSignal::Consumed | PrewarmSignal::RetryImmediately => {
-                                prewarm_backoff = POOL_BACKOFF_BASE;
-                            }
-                            PrewarmSignal::FailedDial => {
-                                tokio::select! {
-                                    _ = shutdown_token.cancelled() => break,
-                                    _ = tokio::time::sleep(prewarm_backoff) => {}
-                                }
-                                prewarm_backoff = (prewarm_backoff * 2).min(POOL_BACKOFF_ACTIVE_WAITERS_MAX);
-                            }
-                        }
-                        if !shutdown_token.is_cancelled() {
-                            let _ = Self::dispatch_prewarm(
-                                &coord,
-                                &listen_targets,
-                                &target_parsed,
-                                self.config.protocol,
-                                self.config.tunnel_id.clone(),
-                                &replenish_tx,
-                                generation,
-                                &active_generation,
-                            )
-                            .await;
-                        }
-                    }
-                    msg_opt = sig_rx.recv() => {
-                        match msg_opt {
-                            Some(Ok(ControlMessage::NewConnection { session_id, .. })) => {
-                                let _ = coord
-                                    .assign(ReverseClientInput::OnDemand {
-                                        session_id,
-                                        target: target_parsed.clone(),
-                                        protocol: self.config.protocol,
-                                    })
-                                    .await;
-                            }
-                            Some(Ok(_)) => {}
-                            _ => {
-                                if router.promote_standby_if_closed().await
-                                    || router.has_active_channel().await
-                                {
-                                    continue;
-                                }
-                                if pool_workers > 0
-                                    && !shutdown_token.is_cancelled()
-                                    && Self::wait_for_router_recovery(
-                                        &router,
-                                        DEFAULT_REVERSE_PROMOTE_WAIT.min(self.config.idle_timeout),
-                                        &shutdown_token,
-                                    )
-                                    .await
-                                {
-                                    continue;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            self.run_connected_session(
+                &coord,
+                &target_parsed,
+                &router,
+                sig_rx,
+                replenisher.as_mut(),
+                &shutdown_token,
+            )
+            .await;
 
-            active_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            active_generation.fetch_add(1, Ordering::AcqRel);
             attachment.clear();
             ctrl_cancel.cancel();
 
             if shutdown_token.is_cancelled() {
                 break;
             }
-            if loop_start.elapsed() > REVERSE_BACKOFF_RESET_THRESHOLD {
-                backoff = DEFAULT_REVERSE_BACKOFF_INITIAL;
+            backoff = if loop_start.elapsed() > REVERSE_BACKOFF_RESET_THRESHOLD {
+                DEFAULT_REVERSE_BACKOFF_INITIAL
             } else {
-                backoff = (backoff * 2).min(DEFAULT_REVERSE_BACKOFF_MAX);
-            }
-            tokio::select! {
-                _ = shutdown_token.cancelled() => break,
-                _ = tokio::time::sleep(backoff) => {}
+                (backoff * 2).min(DEFAULT_REVERSE_BACKOFF_MAX)
+            };
+            if !shutdown_token.sleep_or_cancel(backoff).await {
+                break;
             }
         }
 
@@ -688,6 +686,129 @@ impl ReverseClientRunner {
         coord_join.await.map_err(|e| {
             TunnelError::Internal(format!("reverse client coordinator join error: {e}"))
         })
+    }
+
+    async fn dial_and_register(
+        &self,
+        dummy_target: &TargetAddr,
+        sig_config: SignalingConfig,
+        shutdown_token: &CancellationToken,
+    ) -> ControlRegistration {
+        let ctrl_stream = tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => return ControlRegistration::Shutdown,
+            res = self.connector.connect(dummy_target, None) => match res {
+                Ok(ch) => match ch.into_stream() {
+                    Ok(s) => s,
+                    Err(_) => return ControlRegistration::Shutdown,
+                },
+                Err(err) => {
+                    tracing::debug!(error = %err, "reverse control dial failed; backing off");
+                    return ControlRegistration::RetryBackoff;
+                }
+            }
+        };
+
+        let ctrl_cancel = shutdown_token.child_token();
+        let (signaling, mut sig_rx) =
+            SignalingChannel::spawn(ctrl_stream, sig_config, ctrl_cancel.clone());
+        let router = SignalingRouter::new(signaling);
+
+        let reg_msg = ControlMessage::RegisterReverse {
+            listen_addr: self.config.listen_addr.clone(),
+            target_addr: self.config.target_addr.clone(),
+            pool_size: ReverseTiming::clamp_pool_size(self.config.pool_size),
+            protocol: self.config.protocol,
+            tunnel_id: self.config.tunnel_id.clone(),
+        };
+
+        if router.send(reg_msg).await.is_err() {
+            ctrl_cancel.cancel();
+            return ControlRegistration::RetryBackoff;
+        }
+
+        let ack_ok = tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => return ControlRegistration::Shutdown,
+            res = tokio::time::timeout(self.config.idle_timeout, sig_rx.recv()) => {
+                matches!(
+                    res,
+                    Ok(Some(Ok(ControlMessage::RegisterAck { success: true, .. })))
+                )
+            }
+        };
+
+        if !ack_ok {
+            ctrl_cancel.cancel();
+            return ControlRegistration::RetryBackoff;
+        }
+
+        ControlRegistration::Ready {
+            ctrl_cancel,
+            router,
+            sig_rx,
+        }
+    }
+
+    async fn run_connected_session(
+        &self,
+        coord: &CoordinatorHandle<ReverseClientWorkflow>,
+        target_parsed: &TargetAddr,
+        router: &SignalingRouter,
+        mut sig_rx: SignalingReceiver,
+        mut replenisher: Option<&mut PrewarmReplenisher>,
+        shutdown_token: &CancellationToken,
+    ) {
+        let has_pool = replenisher.is_some();
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => break,
+                keep_going = async {
+                    match replenisher.as_mut() {
+                        Some(rep) => rep.step(shutdown_token).await,
+                        None => std::future::pending().await,
+                    }
+                }, if has_pool => {
+                    if !keep_going {
+                        break;
+                    }
+                }
+                msg_opt = sig_rx.recv() => {
+                    match msg_opt {
+                        Some(Ok(ControlMessage::NewConnection { session_id, .. })) => {
+                            let _ = coord
+                                .assign(ReverseClientInput::OnDemand {
+                                    session_id,
+                                    target: target_parsed.clone(),
+                                    protocol: self.config.protocol,
+                                })
+                                .await;
+                        }
+                        Some(Ok(_)) => {}
+                        _ => {
+                            if router.promote_standby_if_closed().await
+                                || router.has_active_channel().await
+                            {
+                                continue;
+                            }
+                            if has_pool
+                                && !shutdown_token.is_cancelled()
+                                && Self::wait_for_router_recovery(
+                                    router,
+                                    DEFAULT_REVERSE_PROMOTE_WAIT.min(self.config.idle_timeout),
+                                    shutdown_token,
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[doc(hidden)]
@@ -715,31 +836,6 @@ impl ReverseClientRunner {
                 }
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn dispatch_prewarm(
-        coord: &CoordinatorHandle<ReverseClientWorkflow>,
-        listen_targets: &[TargetAddr],
-        default_target: &TargetAddr,
-        default_protocol: L4Protocol,
-        tunnel_id: Option<String>,
-        replenish_tx: &mpsc::UnboundedSender<PrewarmSignal>,
-        generation: u64,
-        active_generation: &Arc<std::sync::atomic::AtomicU64>,
-    ) -> Result<(), TaskError> {
-        let _ = coord
-            .assign(ReverseClientInput::Prewarmed {
-                listen_targets: listen_targets.to_vec(),
-                default_target: default_target.clone(),
-                default_protocol,
-                tunnel_id,
-                replenish_tx: replenish_tx.clone(),
-                generation,
-                active_generation: Arc::clone(active_generation),
-            })
-            .await?;
-        Ok(())
     }
 
     fn build_listen_targets(listen_addr: &str, fallback: &TargetAddr) -> Vec<TargetAddr> {

@@ -28,14 +28,12 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
 static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -88,16 +86,19 @@ impl ReverseIdleTarget {
     }
 }
 
-/// Active grace-period registration preserving a bound reverse listener across brief disconnects.
-#[doc(hidden)]
-pub struct GraceHandle {
+struct GraceCleanup {
     key: CompactString,
     slot_id: u64,
-    rx: mpsc::Receiver<ReattachPayload>,
     closed_flag: Arc<AtomicBool>,
     closed_notify: Arc<Notify>,
     registry: Arc<DashMap<CompactString, GraceSlot, ahash::RandomState>>,
-    finished: bool,
+}
+
+/// Active grace-period registration preserving a bound reverse listener across brief disconnects.
+#[doc(hidden)]
+pub struct GraceHandle {
+    rx: mpsc::Receiver<ReattachPayload>,
+    cleanup: Option<GraceCleanup>,
 }
 
 impl GraceHandle {
@@ -122,13 +123,12 @@ impl GraceHandle {
     }
 
     fn cleanup(&mut self) {
-        if !self.finished {
-            self.finished = true;
+        if let Some(c) = self.cleanup.take() {
             self.rx.close();
-            self.registry
-                .remove_if(self.key.as_str(), |_, slot| slot.id == self.slot_id);
-            self.closed_flag.store(true, Ordering::Release);
-            self.closed_notify.notify_waiters();
+            c.registry
+                .remove_if(c.key.as_str(), |_, slot| slot.id == c.slot_id);
+            c.closed_flag.store(true, Ordering::Release);
+            c.closed_notify.notify_waiters();
         }
     }
 }
@@ -139,70 +139,71 @@ impl Drop for GraceHandle {
     }
 }
 
-struct PendingSessionGuard {
+struct PendingSessionCleanup {
     hub: Arc<ReverseSessionHub>,
     session_id: CompactString,
     gate: Arc<SendCommitGate>,
-    rx: Option<oneshot::Receiver<Box<dyn TunnelStream>>>,
+    rx: oneshot::Receiver<Box<dyn TunnelStream>>,
     linger_timeout: Duration,
-    active: bool,
 }
+
+struct PendingSessionGuard(Option<PendingSessionCleanup>);
 
 impl PendingSessionGuard {
     fn rx_mut(&mut self) -> Option<&mut oneshot::Receiver<Box<dyn TunnelStream>>> {
-        self.rx.as_mut()
+        self.0.as_mut().map(|p| &mut p.rx)
     }
 
     fn defuse(mut self) {
-        self.active = false;
+        self.0 = None;
     }
 }
 
 impl Drop for PendingSessionGuard {
     fn drop(&mut self) {
-        if !self.active {
+        let Some(p) = self.0.take() else {
             return;
-        }
-        if self.gate.try_cancel() {
+        };
+        if p.gate.try_cancel() {
             // Cancelled before wire commit: clean up immediately.
-            self.hub.remove_session(&self.session_id);
-        } else if let Some(rx) = self.rx.take() {
+            p.hub.remove_session(&p.session_id);
+        } else {
             // Already committed on the wire (`start_send`): keep pending session alive
             // until either paired via `fulfill()` or `linger_timeout` expires.
-            let hub = Arc::clone(&self.hub);
-            let session_id = self.session_id.clone();
-            let timeout = self.linger_timeout;
             tokio::spawn(async move {
-                let _ = tokio::time::timeout(timeout, rx).await;
-                hub.remove_session(&session_id);
+                let _ = tokio::time::timeout(p.linger_timeout, p.rx).await;
+                p.hub.remove_session(&p.session_id);
             });
         }
     }
 }
 
-#[doc(hidden)]
-pub struct RegisteredCoordinatorGuard {
+struct CoordinatorRegistration {
     hub: Arc<ReverseSessionHub>,
     protocol: L4Protocol,
     listen_addr: String,
     tunnel_id: Option<String>,
     target: Arc<ReverseIdleTarget>,
-    released: bool,
 }
+
+#[doc(hidden)]
+pub struct RegisteredCoordinatorGuard(Option<CoordinatorRegistration>);
 
 impl RegisteredCoordinatorGuard {
     #[doc(hidden)]
     pub async fn shutdown(mut self) {
-        self.released = true;
-        let is_last = self.hub.unregister_coordinator(
-            self.protocol,
-            &self.listen_addr,
-            self.tunnel_id.as_deref(),
-            &self.target,
+        let Some(reg) = self.0.take() else {
+            return;
+        };
+        let is_last = reg.hub.unregister_coordinator(
+            reg.protocol,
+            &reg.listen_addr,
+            reg.tunnel_id.as_deref(),
+            &reg.target,
         );
-        if is_last || self.tunnel_id.is_none() {
-            let _ = self.target.coord.graceful_stop().await;
-            if let Some(join) = self.target.take_join() {
+        if is_last || reg.tunnel_id.is_none() {
+            let _ = reg.target.coord.graceful_stop().await;
+            if let Some(join) = reg.target.take_join() {
                 let _ = join.await;
             }
         }
@@ -211,16 +212,17 @@ impl RegisteredCoordinatorGuard {
 
 impl Drop for RegisteredCoordinatorGuard {
     fn drop(&mut self) {
-        if !self.released {
-            let is_last = self.hub.unregister_coordinator(
-                self.protocol,
-                &self.listen_addr,
-                self.tunnel_id.as_deref(),
-                &self.target,
-            );
-            if is_last || self.tunnel_id.is_none() {
-                self.target.coord.force_stop();
-            }
+        let Some(reg) = self.0.take() else {
+            return;
+        };
+        let is_last = reg.hub.unregister_coordinator(
+            reg.protocol,
+            &reg.listen_addr,
+            reg.tunnel_id.as_deref(),
+            &reg.target,
+        );
+        if is_last || reg.tunnel_id.is_none() {
+            reg.target.coord.force_stop();
         }
     }
 }
@@ -253,14 +255,13 @@ impl ReverseSessionHub {
     ) -> PendingSessionGuard {
         let (tx, rx) = oneshot::channel();
         self.pending_sessions.insert(session_id.clone(), tx);
-        PendingSessionGuard {
+        PendingSessionGuard(Some(PendingSessionCleanup {
             hub: Arc::clone(self),
             session_id,
             gate,
-            rx: Some(rx),
+            rx,
             linger_timeout,
-            active: true,
-        }
+        }))
     }
 
     #[doc(hidden)]
@@ -354,14 +355,13 @@ impl ReverseSessionHub {
                     created
                 }
             };
-            let guard = RegisteredCoordinatorGuard {
+            let guard = RegisteredCoordinatorGuard(Some(CoordinatorRegistration {
                 hub: Arc::clone(self),
                 protocol,
                 listen_addr: listen_addr.to_string(),
                 tunnel_id: Some(tid.clone()),
                 target: Arc::clone(&slot),
-                released: false,
-            };
+            }));
             (slot, guard)
         } else {
             let key =
@@ -383,14 +383,13 @@ impl ReverseSessionHub {
             if let Some(old) = self.reverse_coordinators.insert(key, Arc::clone(&target)) {
                 old.coord.force_stop();
             }
-            let guard = RegisteredCoordinatorGuard {
+            let guard = RegisteredCoordinatorGuard(Some(CoordinatorRegistration {
                 hub: Arc::clone(self),
                 protocol,
                 listen_addr: listen_addr.to_string(),
                 tunnel_id: None,
                 target: Arc::clone(&target),
-                released: false,
-            };
+            }));
             (target, guard)
         }
     }
@@ -430,15 +429,18 @@ impl ReverseSessionHub {
         new_tunnel_id: Option<String>,
         guard: &mut RegisteredCoordinatorGuard,
     ) {
-        if guard.tunnel_id == new_tunnel_id {
+        let Some(reg) = guard.0.as_mut() else {
+            return;
+        };
+        if reg.tunnel_id == new_tunnel_id {
             return;
         }
 
         let _ = self.unregister_coordinator(
             protocol,
             listen_addr,
-            guard.tunnel_id.as_deref(),
-            &guard.target,
+            reg.tunnel_id.as_deref(),
+            &reg.target,
         );
 
         match new_tunnel_id {
@@ -447,18 +449,18 @@ impl ReverseSessionHub {
                 .entry(CompactString::from(new_tid.as_str()))
             {
                 Entry::Vacant(entry) => {
-                    guard.target.listeners.fetch_add(1, Ordering::AcqRel);
-                    entry.insert(Arc::clone(&guard.target));
-                    guard.tunnel_id = Some(new_tid);
+                    reg.target.listeners.fetch_add(1, Ordering::AcqRel);
+                    entry.insert(Arc::clone(&reg.target));
+                    reg.tunnel_id = Some(new_tid);
                 }
                 Entry::Occupied(entry) => {
-                    if Arc::ptr_eq(entry.get(), &guard.target) {
-                        guard.target.listeners.fetch_add(1, Ordering::AcqRel);
-                        guard.tunnel_id = Some(new_tid);
+                    if Arc::ptr_eq(entry.get(), &reg.target) {
+                        reg.target.listeners.fetch_add(1, Ordering::AcqRel);
+                        reg.tunnel_id = Some(new_tid);
                     } else {
                         // A distinct coordinator already owns `new_tid`; keep this
                         // listener running with its own coordinator unkeyed.
-                        guard.tunnel_id = None;
+                        reg.tunnel_id = None;
                     }
                 }
             },
@@ -466,8 +468,8 @@ impl ReverseSessionHub {
                 let key =
                     CompactString::from(MappingSpec::canonical_reverse_key(protocol, listen_addr));
                 self.reverse_coordinators
-                    .insert(key, Arc::clone(&guard.target));
-                guard.tunnel_id = None;
+                    .insert(key, Arc::clone(&reg.target));
+                reg.tunnel_id = None;
             }
         }
     }
@@ -489,13 +491,14 @@ impl ReverseSessionHub {
             },
         );
         GraceHandle {
-            key,
-            slot_id,
             rx,
-            closed_flag,
-            closed_notify,
-            registry: Arc::clone(&self.grace_listeners),
-            finished: false,
+            cleanup: Some(GraceCleanup {
+                key,
+                slot_id,
+                closed_flag,
+                closed_notify,
+                registry: Arc::clone(&self.grace_listeners),
+            }),
         }
     }
 
@@ -610,8 +613,31 @@ impl ReverseSignaler for RouterReverseSignaler {
     }
 }
 
+enum ControlLinkState {
+    Connected,
+    InGrace {
+        grace: GraceHandle,
+        deadline: reusable_future::ReusableFutureRef<'static, ()>,
+    },
+}
+
 /// Supervises one reverse control session end-to-end on the server stack.
-pub struct ReverseControlSession;
+pub struct ReverseControlSession {
+    listen_addr: String,
+    protocol: L4Protocol,
+    tunnel_id: Option<String>,
+    idle_timeout: Duration,
+    grace_period: Duration,
+    sig_config: SignalingConfig,
+    cancel_token: CancellationToken,
+    hub: Arc<ReverseSessionHub>,
+    coord_target: Arc<ReverseIdleTarget>,
+    coord_guard: Option<RegisteredCoordinatorGuard>,
+    router: SignalingRouter,
+    sig_rx: SignalingReceiver,
+    disconnect_notify: Arc<Notify>,
+    link_state: ControlLinkState,
+}
 
 impl ReverseControlSession {
     /// Drives initial `RegisterReverse` handshake, spawns `ReverseServerRunner`, and
@@ -631,7 +657,6 @@ impl ReverseControlSession {
             return;
         };
 
-        let mut tunnel_id = tunnel_id;
         let reattach = ReattachPayload {
             ctrl_stream: Box::new(ctrl_stream),
             tunnel_id: tunnel_id.clone(),
@@ -676,7 +701,7 @@ impl ReverseControlSession {
             heartbeat_interval,
             idle_timeout,
         };
-        let (signaling, mut sig_rx) =
+        let (signaling, sig_rx) =
             SignalingChannel::spawn_framed(ctrl_stream, sig_config, cancel_token.child_token());
         let router = SignalingRouter::new(signaling);
 
@@ -693,7 +718,7 @@ impl ReverseControlSession {
         ));
 
         let soft_cap = ReverseTiming::pool_soft_cap(pool_size);
-        let (coord_target, mut coord_guard) = hub.register_or_join_coordinator(
+        let (coord_target, coord_guard) = hub.register_or_join_coordinator(
             protocol,
             &listen_addr,
             tunnel_id.clone(),
@@ -743,163 +768,137 @@ impl ReverseControlSession {
         );
 
         let runner_cancel = cancel_token.child_token();
-        let mut runner_handle = tokio::spawn(runner.run(runner_cancel.clone()));
+        let runner_handle = tokio::spawn(runner.run(runner_cancel.clone()));
 
-        let grace_period = ReverseTiming::grace_period(idle_timeout);
-        let mut grace_handle: Option<GraceHandle> = None;
-        let mut grace_deadline: Option<Pin<Box<Sleep>>> = None;
+        let session = Self {
+            listen_addr,
+            protocol,
+            tunnel_id,
+            idle_timeout,
+            grace_period: ReverseTiming::grace_period(idle_timeout),
+            sig_config,
+            cancel_token,
+            hub,
+            coord_target,
+            coord_guard: Some(coord_guard),
+            router,
+            sig_rx,
+            disconnect_notify,
+            link_state: ControlLinkState::Connected,
+        };
+        session.supervise(runner_cancel, runner_handle).await;
+    }
 
+    async fn supervise(
+        mut self,
+        runner_cancel: CancellationToken,
+        mut runner_handle: JoinHandle<Result<Option<CoordinatorSummary>, TunnelError>>,
+    ) {
         loop {
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => break,
-                _ = &mut runner_handle => {
-                    coord_guard.shutdown().await;
-                    return;
-                }
-                Some(reattach) = Self::poll_grace_reattach(&mut grace_handle), if grace_handle.is_some() => {
-                    Self::handle_grace_reattach(
-                        reattach,
-                        protocol,
-                        &listen_addr,
-                        &mut tunnel_id,
-                        &hub,
-                        &coord_target,
-                        &mut coord_guard,
-                        sig_config,
-                        &sig_rx,
-                        &router,
-                        &mut grace_handle,
-                        &mut grace_deadline,
-                        &cancel_token,
-                    ).await;
-                }
-                _ = Self::poll_sleep(&mut grace_deadline), if grace_deadline.is_some() => {
-                    if let Some(reattach) = grace_handle.as_mut().and_then(|g| g.close_and_try_recv()) {
-                        Self::handle_grace_reattach(
-                            reattach,
-                            protocol,
-                            &listen_addr,
-                            &mut tunnel_id,
-                            &hub,
-                            &coord_target,
-                            &mut coord_guard,
-                            sig_config,
-                            &sig_rx,
-                            &router,
-                            &mut grace_handle,
-                            &mut grace_deadline,
-                            &cancel_token,
-                        ).await;
-                        continue;
-                    }
-                    break;
-                }
-                _ = disconnect_notify.notified(), if grace_handle.is_none() => {
-                    if !router.has_active_channel().await
-                        && !Self::recover_or_enter_grace(
-                            &listen_addr,
-                            protocol,
-                            tunnel_id.as_deref(),
-                            idle_timeout,
-                            grace_period,
-                            sig_config,
-                            &cancel_token,
-                            &hub,
-                            &coord_target,
-                            &router,
-                            &sig_rx,
-                            &mut grace_handle,
-                            &mut grace_deadline,
-                        ).await
-                    {
-                        break;
-                    }
-                }
-                msg_opt = sig_rx.recv(), if grace_handle.is_none() => {
-                    match msg_opt {
-                        Some(Ok(ControlMessage::Ping | ControlMessage::Pong | ControlMessage::RegisterReverse { .. } | ControlMessage::RegisterAck { .. } | ControlMessage::NewConnection { .. })) => {}
-                        _ => {
-                            if !Self::recover_or_enter_grace(
-                                &listen_addr,
-                                protocol,
-                                tunnel_id.as_deref(),
-                                idle_timeout,
-                                grace_period,
-                                sig_config,
-                                &cancel_token,
-                                &hub,
-                                &coord_target,
-                                &router,
-                                &sig_rx,
-                                &mut grace_handle,
-                                &mut grace_deadline,
-                            ).await {
+            match &mut self.link_state {
+                ControlLinkState::Connected => {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel_token.cancelled() => break,
+                        _ = &mut runner_handle => {
+                            if let Some(guard) = self.coord_guard.take() {
+                                guard.shutdown().await;
+                            }
+                            return;
+                        }
+                        _ = self.disconnect_notify.notified() => {
+                            if !self.router.has_active_channel().await
+                                && !self.recover_or_enter_grace().await
+                            {
                                 break;
                             }
+                        }
+                        msg_opt = self.sig_rx.recv() => {
+                            match msg_opt {
+                                Some(Ok(
+                                    ControlMessage::Ping
+                                    | ControlMessage::Pong
+                                    | ControlMessage::RegisterReverse { .. }
+                                    | ControlMessage::RegisterAck { .. }
+                                    | ControlMessage::NewConnection { .. },
+                                )) => {}
+                                _ => {
+                                    if !self.recover_or_enter_grace().await {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ControlLinkState::InGrace { grace, deadline } => {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel_token.cancelled() => break,
+                        _ = &mut runner_handle => {
+                            if let Some(guard) = self.coord_guard.take() {
+                                guard.shutdown().await;
+                            }
+                            return;
+                        }
+                        Some(reattach) = grace.recv() => {
+                            self.handle_grace_reattach(reattach).await;
+                        }
+                        () = &mut *deadline => {
+                            if let Some(reattach) = grace.close_and_try_recv() {
+                                self.handle_grace_reattach(reattach).await;
+                                continue;
+                            }
+                            break;
                         }
                     }
                 }
             }
         }
 
-        if let Some(g) = grace_handle.take() {
-            g.finish();
-        }
+        self.link_state = ControlLinkState::Connected;
         runner_cancel.cancel();
         let _ = runner_handle.await;
-        coord_guard.shutdown().await;
-    }
-
-    async fn poll_grace_reattach(grace: &mut Option<GraceHandle>) -> Option<ReattachPayload> {
-        match grace.as_mut() {
-            Some(g) => g.recv().await,
-            None => None,
+        if let Some(guard) = self.coord_guard.take() {
+            guard.shutdown().await;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_grace_reattach(
-        reattach: ReattachPayload,
-        protocol: L4Protocol,
-        listen_addr: &str,
-        tunnel_id: &mut Option<String>,
-        hub: &ReverseSessionHub,
-        coord_target: &ReverseIdleTarget,
-        coord_guard: &mut RegisteredCoordinatorGuard,
-        sig_config: SignalingConfig,
-        sig_rx: &SignalingReceiver,
-        router: &SignalingRouter,
-        grace_handle: &mut Option<GraceHandle>,
-        grace_deadline: &mut Option<Pin<Box<Sleep>>>,
-        cancel_token: &CancellationToken,
-    ) {
-        if let Some(g) = grace_handle.take() {
-            g.finish();
+    async fn handle_grace_reattach(&mut self, reattach: ReattachPayload) {
+        if let ControlLinkState::InGrace { grace, .. } =
+            std::mem::replace(&mut self.link_state, ControlLinkState::Connected)
+        {
+            grace.finish();
         }
-        *grace_deadline = None;
-        if reattach.tunnel_id != *tunnel_id {
-            hub.migrate_coordinator_tunnel_id(
-                protocol,
-                listen_addr,
-                reattach.tunnel_id.clone(),
-                coord_guard,
-            );
-            *tunnel_id = reattach.tunnel_id;
+        if reattach.tunnel_id != self.tunnel_id {
+            if let Some(ref mut guard) = self.coord_guard {
+                self.hub.migrate_coordinator_tunnel_id(
+                    self.protocol,
+                    &self.listen_addr,
+                    reattach.tunnel_id.clone(),
+                    guard,
+                );
+            }
+            self.tunnel_id = reattach.tunnel_id;
         }
-        let new_gen = coord_target.bump_generation();
-        let _ = coord_target.coord.sweep_before_generation(new_gen).await;
-        if let Some(sink) = sig_rx.event_sink() {
+        let new_gen = self.coord_target.bump_generation();
+        let _ = self
+            .coord_target
+            .coord
+            .sweep_before_generation(new_gen)
+            .await;
+        if let Some(sink) = self.sig_rx.event_sink() {
             let new_handle = SignalingChannel::spawn_framed_with_event_sink(
                 *reattach.ctrl_stream,
-                sig_config,
+                self.sig_config,
                 sink,
-                cancel_token.child_token(),
+                self.cancel_token.child_token(),
             );
-            router.attach(new_handle);
-            let _ = router
+            self.router.attach(new_handle);
+            let _ = self
+                .router
                 .send(ControlMessage::RegisterAck {
-                    listen_addr: listen_addr.to_string(),
+                    listen_addr: self.listen_addr.clone(),
                     success: true,
                     error_msg: None,
                 })
@@ -907,42 +906,21 @@ impl ReverseControlSession {
         }
     }
 
-    async fn poll_sleep(sleep_opt: &mut Option<Pin<Box<Sleep>>>) {
-        if let Some(sleep) = sleep_opt.as_mut() {
-            sleep.as_mut().await;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn recover_or_enter_grace(
-        listen_addr: &str,
-        protocol: L4Protocol,
-        tunnel_id: Option<&str>,
-        idle_timeout: Duration,
-        grace_period: Duration,
-        sig_config: SignalingConfig,
-        cancel_token: &CancellationToken,
-        hub: &ReverseSessionHub,
-        coord_target: &ReverseIdleTarget,
-        router: &SignalingRouter,
-        sig_rx: &SignalingReceiver,
-        grace_handle: &mut Option<GraceHandle>,
-        grace_deadline: &mut Option<Pin<Box<Sleep>>>,
-    ) -> bool {
-        if cancel_token.is_cancelled() {
+    async fn recover_or_enter_grace(&mut self) -> bool {
+        if self.cancel_token.is_cancelled() {
             return false;
         }
-        if router.promote_standby_if_closed().await {
+        if self.router.promote_standby_if_closed().await {
             return true;
         }
-        if grace_handle.is_none() {
-            *grace_handle = Some(hub.register_grace_listener(protocol, listen_addr));
-        }
+        let grace = self
+            .hub
+            .register_grace_listener(self.protocol, &self.listen_addr);
 
         // Generalized 0xA6 promotion extracting an Idle transport straight from Coordinator
         // when no dedicated standby channel exists (single-listener mode without shared tunnel_id).
-        if tunnel_id.is_none()
-            && let Ok(Some(mut transport)) = coord_target.coord.take_idle_transport().await
+        if self.tunnel_id.is_none()
+            && let Ok(Some(mut transport)) = self.coord_target.coord.take_idle_transport().await
         {
             let write_fut = async {
                 transport
@@ -951,29 +929,27 @@ impl ReverseControlSession {
                     .await?;
                 transport.stream.flush().await
             };
-            if tokio::time::timeout(ReverseTiming::frame_timeout(idle_timeout), write_fut)
+            if tokio::time::timeout(ReverseTiming::frame_timeout(self.idle_timeout), write_fut)
                 .await
                 .is_ok_and(|r| r.is_ok())
-                && let Some(sink) = sig_rx.event_sink()
+                && let Some(sink) = self.sig_rx.event_sink()
             {
                 let promoted_handle = SignalingChannel::spawn_with_event_sink(
                     transport.stream,
-                    sig_config,
+                    self.sig_config,
                     sink,
-                    cancel_token.child_token(),
+                    self.cancel_token.child_token(),
                 );
-                router.attach(promoted_handle);
-                if let Some(g) = grace_handle.take() {
-                    g.finish();
-                }
-                *grace_deadline = None;
+                self.router.attach(promoted_handle);
+                grace.finish();
                 return true;
             }
         }
 
-        if grace_deadline.is_none() {
-            *grace_deadline = Some(Box::pin(tokio::time::sleep(grace_period)));
-        }
+        let mut deadline = reusable_future::ReusableFutureRef::default();
+        let grace_period = self.grace_period;
+        deadline.set(move || tokio::time::sleep(grace_period));
+        self.link_state = ControlLinkState::InGrace { grace, deadline };
         true
     }
 

@@ -177,22 +177,39 @@ impl PlatformUdsListener {
         })
     }
 
-    /// Asynchronously accepts an incoming connection from the Windows AF_UNIX listener.
-    pub async fn accept(&mut self) -> io::Result<(Box<dyn TunnelStream>, String)> {
-        let rx = self
-            .rx
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "Listener closed"))?;
-        let std_stream = rx
-            .recv()
-            .await
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "Listener closed"))?;
+    /// Polls for an incoming connection on the Windows AF_UNIX listener.
+    pub fn poll_accept(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<(Box<dyn TunnelStream>, String)>> {
+        let Some(rx) = self.rx.as_mut() else {
+            return std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Listener closed",
+            )));
+        };
+        let Some(std_stream) = std::task::ready!(rx.poll_recv(cx)) else {
+            return std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Listener closed",
+            )));
+        };
 
         let raw = std_stream.into_raw_socket();
         let std_tcp = unsafe { std::net::TcpStream::from_raw_socket(raw) };
-        std_tcp.set_nonblocking(true)?;
-        let async_stream = TcpStream::from_std(std_tcp)?;
-        Ok((Box::new(async_stream), "uds".to_string()))
+        if let Err(e) = std_tcp.set_nonblocking(true) {
+            return std::task::Poll::Ready(Err(e));
+        }
+        let async_stream = match TcpStream::from_std(std_tcp) {
+            Ok(s) => s,
+            Err(e) => return std::task::Poll::Ready(Err(e)),
+        };
+        std::task::Poll::Ready(Ok((Box::new(async_stream), "uds".to_string())))
+    }
+
+    /// Asynchronously accepts an incoming connection from the Windows AF_UNIX listener.
+    pub async fn accept(&mut self) -> io::Result<(Box<dyn TunnelStream>, String)> {
+        std::future::poll_fn(|cx| self.poll_accept(cx)).await
     }
 }
 

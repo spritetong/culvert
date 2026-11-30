@@ -8,7 +8,6 @@
 
 use bytes::Bytes;
 use futures_util::future::poll_fn;
-use reusable_future::ReusableFutureRef;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::pin::Pin;
@@ -33,7 +32,7 @@ use culvert::core::error::TaskError;
 use culvert::core::stage::ActiveStage;
 use culvert::core::stream::{HeartbeatStatus, StreamCaps, TunnelStream};
 use culvert::frontend::udp::UdpFrontend;
-use culvert::frontend::{Frontend, FrontendAccept, FrontendOutput};
+use culvert::frontend::{Frontend, FrontendAccept};
 use culvert::io::channel::{Datagram, DatagramIo, IoChannel};
 use culvert::relay::{ChannelRelay, RelayCounters};
 
@@ -201,18 +200,14 @@ fn current_process_rss_bytes() -> Option<usize> {
 }
 
 async fn accept_one_frontend(fe: &mut UdpFrontend) -> FrontendAccept {
-    let mut slot: ReusableFutureRef<'static, FrontendOutput> = ReusableFutureRef::default();
-    fe.accept(&mut slot);
-    tokio::time::timeout(Duration::from_secs(2), &mut slot)
+    tokio::time::timeout(Duration::from_secs(2), fe.accept_one())
         .await
-        .expect("Timed out waiting for UdpFrontend::accept")
-        .expect("UdpFrontend::accept returned error")
+        .expect("Timed out waiting for UdpFrontend::accept_one")
+        .expect("UdpFrontend::accept_one returned error")
 }
 
 async fn try_accept_frontend(fe: &mut UdpFrontend, timeout: Duration) -> Option<FrontendAccept> {
-    let mut slot: ReusableFutureRef<'static, FrontendOutput> = ReusableFutureRef::default();
-    fe.accept(&mut slot);
-    let res = tokio::time::timeout(timeout, &mut slot).await.ok()?;
+    let res = tokio::time::timeout(timeout, fe.accept_one()).await.ok()?;
     res.ok()
 }
 

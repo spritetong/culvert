@@ -959,15 +959,11 @@ async fn mapping_shutdown_preserves_shared_idle() {
     let hub_fe_x = culvert::frontend::FrontendOutput::Err(TunnelError::Shutdown);
     struct OneShotShutdownFrontend(Option<culvert::frontend::FrontendOutput>);
     impl culvert::frontend::Frontend for OneShotShutdownFrontend {
-        fn accept(
+        fn poll_accept(
             &mut self,
-            slot: &mut reusable_future::ReusableFutureRef<
-                'static,
-                culvert::frontend::FrontendOutput,
-            >,
-        ) {
-            let item = self.0.take();
-            slot.set(|| async move { item.unwrap_or(Err(TunnelError::Shutdown)) });
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<culvert::frontend::FrontendOutput> {
+            std::task::Poll::Ready(self.0.take().unwrap_or(Err(TunnelError::Shutdown)))
         }
         fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()> {
             Box::pin(async {})

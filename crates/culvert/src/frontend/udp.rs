@@ -8,7 +8,6 @@
 use ahash::AHashMap;
 use bytes::BytesMut;
 use parking_lot::Mutex;
-use reusable_future::ReusableFutureRef;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,7 +54,7 @@ impl FrontendFactory for UdpFrontendFactory {
 pub struct UdpFrontend {
     socket: Arc<UdpSocket>,
     sessions: Arc<Mutex<UdpSessionMap>>,
-    accept_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<FrontendOutput>>>,
+    accept_rx: mpsc::Receiver<FrontendOutput>,
     cancel_token: CancellationToken,
     recv_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -295,7 +294,7 @@ impl UdpFrontend {
         Ok(Self {
             socket,
             sessions,
-            accept_rx: Arc::new(tokio::sync::Mutex::new(accept_rx)),
+            accept_rx,
             cancel_token,
             recv_task: Some(recv_task),
         })
@@ -308,22 +307,14 @@ impl UdpFrontend {
 }
 
 impl Frontend for UdpFrontend {
-    fn accept(&mut self, slot: &mut ReusableFutureRef<'static, FrontendOutput>) {
-        if !slot.is_empty() {
-            return;
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<FrontendOutput> {
+        if self.cancel_token.is_cancelled() {
+            return Poll::Ready(Err(TunnelError::Shutdown));
         }
-        let rx = Arc::clone(&self.accept_rx);
-        let cancel = self.cancel_token.clone();
-        slot.set(move || async move {
-            let Some(mut guard) = rx.lock().cancel_with(&cancel).await else {
-                return Err(TunnelError::Shutdown);
-            };
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(TunnelError::Shutdown),
-                item = guard.recv() => item.unwrap_or(Err(TunnelError::Shutdown)),
-            }
-        });
+        match std::task::ready!(self.accept_rx.poll_recv(cx)) {
+            Some(item) => Poll::Ready(item),
+            None => Poll::Ready(Err(TunnelError::Shutdown)),
+        }
     }
 
     fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()> {
@@ -333,9 +324,8 @@ impl Frontend for UdpFrontend {
             if let Some(task) = self.recv_task.take() {
                 let _ = task.await;
             }
-            let mut rx = self.accept_rx.lock().await;
-            rx.close();
-            while rx.try_recv().is_ok() {}
+            self.accept_rx.close();
+            while self.accept_rx.try_recv().is_ok() {}
         })
     }
 }
@@ -466,12 +456,8 @@ mod tests {
         client_a.send_to(b"hello-a", listen_addr).await.unwrap();
         client_b.send_to(b"hello-b", listen_addr).await.unwrap();
 
-        let mut slot = ReusableFutureRef::default();
-        fe.accept(&mut slot);
-        let acc1 = (&mut slot).await.unwrap();
-
-        fe.accept(&mut slot);
-        let acc2 = (&mut slot).await.unwrap();
+        let acc1 = fe.accept_one().await.unwrap();
+        let acc2 = fe.accept_one().await.unwrap();
 
         assert_ne!(acc1.peer, acc2.peer);
 
@@ -522,9 +508,7 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.send_to(b"ping", listen_addr).await.unwrap();
 
-        let mut slot = ReusableFutureRef::default();
-        fe.accept(&mut slot);
-        let acc = slot.await.unwrap();
+        let acc = fe.accept_one().await.unwrap();
 
         let (stream_tunnel, mut stream_target) = tokio::io::duplex(4096);
         let cancel = CancellationToken::new();
@@ -590,9 +574,7 @@ mod tests {
         let big_payload = vec![0x42u8; 60_000];
         client_a.send_to(&big_payload, listen_addr).await.unwrap();
 
-        let mut slot = ReusableFutureRef::default();
-        fe.accept(&mut slot);
-        let acc_a = tokio::time::timeout(Duration::from_secs(2), &mut slot)
+        let acc_a = tokio::time::timeout(Duration::from_secs(2), fe.accept_one())
             .await
             .unwrap()
             .unwrap();
@@ -606,8 +588,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         client_b.send_to(b"peer-b-ok", listen_addr).await.unwrap();
-        fe.accept(&mut slot);
-        let acc_b = tokio::time::timeout(Duration::from_secs(2), &mut slot)
+        let acc_b = tokio::time::timeout(Duration::from_secs(2), fe.accept_one())
             .await
             .unwrap()
             .unwrap();
@@ -667,11 +648,9 @@ mod tests {
         // Wait briefly so recv_task processes all packets without stalling when accept_tx fills.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let mut slot = ReusableFutureRef::default();
         let mut accepted = Vec::new();
         for _ in 0..ACCEPTED_STREAM_QUEUE_SIZE {
-            fe.accept(&mut slot);
-            let acc = tokio::time::timeout(Duration::from_secs(1), &mut slot)
+            let acc = tokio::time::timeout(Duration::from_secs(1), fe.accept_one())
                 .await
                 .expect("accept stalled")
                 .unwrap();
@@ -754,9 +733,7 @@ mod tests {
         let first_payload = vec![0x11u8; sizes[0]];
         client.send_to(&first_payload, listen_addr).await.unwrap();
 
-        let mut slot = ReusableFutureRef::default();
-        fe.accept(&mut slot);
-        let acc = tokio::time::timeout(Duration::from_secs(2), &mut slot)
+        let acc = tokio::time::timeout(Duration::from_secs(2), fe.accept_one())
             .await
             .unwrap()
             .unwrap();

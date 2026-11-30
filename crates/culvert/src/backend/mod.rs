@@ -13,8 +13,8 @@ use crate::io::channel::IoChannel;
 use crate::io::error::TunnelError;
 use crate::io::stream::BoxFuture;
 use compact_str::CompactString;
-use reusable_future::ReusableFutureRef;
 use serde::{Deserialize, Serialize};
+use std::task::{Context, Poll};
 use tokio_util::sync::CancellationToken;
 
 pub mod registry;
@@ -89,13 +89,8 @@ pub trait TransportConnector: Send + Sync {
 
 /// Dynamic trait object for accepting inbound relay channels from clients.
 pub trait TransportListener: Send + Sync {
-    /// Asynchronously awaits and accepts the next incoming channel into `slot`.
-    ///
-    /// Loop callers keep the slot outside `tokio::select!` and poll `&mut slot`
-    /// in a branch, so an in-flight accept survives other branches winning and
-    /// no allocation is needed per loop turn. `is_empty()` uses a null-pointer
-    /// sentinel, so zero-sized futures are safe.
-    fn accept(&mut self, slot: &mut ReusableFutureRef<'static, AcceptOutput>);
+    /// Polls for the next incoming channel without locking a shared receiver mutex.
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<AcceptOutput>;
 
     /// Explicit termination boundary for the listener's own background tasks.
     ///
@@ -105,13 +100,9 @@ pub trait TransportListener: Send + Sync {
     /// The owner must call this before dropping the listener.
     fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()>;
 
-    /// Single-shot accept helper driving a temporary `ReusableFutureRef` slot.
+    /// Single-shot accept helper driving `poll_accept`.
     fn accept_one(&mut self) -> BoxFuture<'_, AcceptOutput> {
-        Box::pin(async move {
-            let mut slot: ReusableFutureRef<'static, AcceptOutput> = ReusableFutureRef::default();
-            self.accept(&mut slot);
-            slot.await
-        })
+        Box::pin(std::future::poll_fn(|cx| self.poll_accept(cx)))
     }
 }
 

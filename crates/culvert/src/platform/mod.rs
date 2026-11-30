@@ -16,10 +16,8 @@ mod unix;
 pub use unix::*;
 
 use bytes::BytesMut;
-use reusable_future::ReusableFutureRef;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -35,10 +33,9 @@ pub use crate::io::addr::{ListenAddr, PeerAddr};
 pub type GenericAcceptOutput = Result<(Box<dyn TunnelStream>, PeerAddr), TunnelError>;
 
 /// Generic listener capable of accepting incoming connections over TCP or Unix Domain Sockets.
-#[derive(Clone)]
 pub enum GenericListener {
-    Tcp(Arc<TcpListener>),
-    Uds(Arc<tokio::sync::Mutex<PlatformUdsListener>>),
+    Tcp(TcpListener),
+    Uds(PlatformUdsListener),
 }
 
 impl GenericListener {
@@ -53,75 +50,59 @@ impl GenericListener {
                     .set_nonblocking(true)
                     .map_err(TunnelError::Io)?;
                 let listener = TcpListener::from_std(std_listener).map_err(TunnelError::Io)?;
-                Ok(GenericListener::Tcp(Arc::new(listener)))
+                Ok(GenericListener::Tcp(listener))
             }
             ListenAddr::Path(path) => {
                 let listener = PlatformUdsListener::bind(&path).map_err(TunnelError::Io)?;
-                Ok(GenericListener::Uds(Arc::new(tokio::sync::Mutex::new(
-                    listener,
-                ))))
+                Ok(GenericListener::Uds(listener))
             }
             ListenAddr::Ip(sa) => {
                 let listener = TcpListener::bind(sa).await.map_err(TunnelError::Io)?;
-                Ok(GenericListener::Tcp(Arc::new(listener)))
+                Ok(GenericListener::Tcp(listener))
             }
             ListenAddr::Domain(host, port) => {
                 let listener = TcpListener::bind((host.as_str(), port))
                     .await
                     .map_err(TunnelError::Io)?;
-                Ok(GenericListener::Tcp(Arc::new(listener)))
+                Ok(GenericListener::Tcp(listener))
             }
         }
     }
 
-    /// Returns an owned `'static` future for the next incoming connection.
-    /// Cloning the listener is two `Arc` clones; callers can embed this in a
-    /// reused slot without allocating a throwaway future container per accept.
-    pub fn accept_owned(&self) -> impl std::future::Future<Output = GenericAcceptOutput> + 'static {
-        let listener = self.clone();
-        async move {
-            match &listener {
-                GenericListener::Tcp(l) => {
-                    let (stream, addr) = l.accept().await.map_err(TunnelError::Io)?;
+    /// Polls for the next incoming connection stream.
+    pub fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<GenericAcceptOutput> {
+        match self {
+            GenericListener::Tcp(l) => match std::task::ready!(l.poll_accept(cx)) {
+                Ok((stream, addr)) => {
                     let _ = SocketTuner::tune_tcp_stream(&stream, true);
                     let canonical_addr = match addr {
                         SocketAddr::V6(v6) => SocketAddr::new(v6.ip().to_canonical(), v6.port()),
                         v4 => v4,
                     };
-                    Ok((
+                    Poll::Ready(Ok((
                         Box::new(stream) as Box<dyn TunnelStream>,
                         PeerAddr::Socket(canonical_addr),
-                    ))
+                    )))
                 }
-                GenericListener::Uds(l) => {
-                    let mut guard = l.lock().await;
-                    let (stream, peer_addr) = guard.accept().await.map_err(TunnelError::Io)?;
+                Err(e) => Poll::Ready(Err(TunnelError::Io(e))),
+            },
+            GenericListener::Uds(l) => match std::task::ready!(l.poll_accept(cx)) {
+                Ok((stream, peer_addr)) => {
                     let peer = if peer_addr.is_empty() {
                         PeerAddr::Path(std::path::PathBuf::from("unnamed"))
                     } else {
                         PeerAddr::Path(std::path::PathBuf::from(peer_addr))
                     };
-                    Ok((stream, peer))
+                    Poll::Ready(Ok((stream, peer)))
                 }
-            }
+                Err(e) => Poll::Ready(Err(TunnelError::Io(e))),
+            },
         }
-    }
-
-    /// Asynchronously awaits and accepts the next incoming connection stream into `slot`.
-    ///
-    /// Loop callers keep `slot` outside `tokio::select!` and poll `&mut slot` in a
-    /// branch, so an in-flight accept survives other branches winning.
-    pub fn accept(&mut self, slot: &mut ReusableFutureRef<'static, GenericAcceptOutput>) {
-        if !slot.is_empty() {
-            return;
-        }
-        let pending = self.accept_owned();
-        slot.set(move || pending);
     }
 
     /// Convenience helper for single-shot / non-loop awaiting.
     pub async fn accept_one(&mut self) -> GenericAcceptOutput {
-        self.accept_owned().await
+        std::future::poll_fn(|cx| self.poll_accept(cx)).await
     }
 }
 
@@ -644,9 +625,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut slot = ReusableFutureRef::default();
-        fe.accept(&mut slot);
-        let res = (&mut slot).await.unwrap();
+        let res = fe.accept_one().await.unwrap();
         let mut ch1 = res.channel.into_datagram().unwrap();
         let mut batch = vec![Datagram {
             flow: FlowKey {
@@ -667,9 +646,7 @@ mod tests {
             c2.send_to(b"udp6", format!("[::1]:{}", port))
                 .await
                 .unwrap();
-            let mut slot2 = ReusableFutureRef::default();
-            fe.accept(&mut slot2);
-            let res2 = (&mut slot2).await.unwrap();
+            let res2 = fe.accept_one().await.unwrap();
             let mut ch2 = res2.channel.into_datagram().unwrap();
             let mut batch2 = vec![Datagram {
                 flow: FlowKey {

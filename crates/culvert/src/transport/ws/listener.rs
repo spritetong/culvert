@@ -26,7 +26,7 @@ use crate::io::channel::IoChannel;
 use crate::transport::ws::model::WsHandshakeHeaders;
 use crate::transport::ws::stream::WsTunnelStream;
 use crate::transport::{ACCEPTED_STREAM_QUEUE_SIZE, AcceptOutput, TransportListener};
-use reusable_future::ReusableFutureRef;
+use std::task::{Context, Poll};
 
 /// Result of an accepted WebSocket connection on the listener.
 type AcceptedResult = AcceptOutput;
@@ -41,7 +41,7 @@ pub struct WsListener {
     auth_token: Option<String>,
     path: Option<String>,
     tls_acceptor: Option<TlsAcceptor>,
-    incoming_rx: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<AcceptedResult>>>>,
+    incoming_rx: Option<mpsc::Receiver<AcceptedResult>>,
     cancel_token: CancellationToken,
     server_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -158,7 +158,7 @@ impl WsListener {
         std_listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(std_listener)?;
         let (tx, rx) = mpsc::channel(ACCEPTED_STREAM_QUEUE_SIZE);
-        self.incoming_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
+        self.incoming_rx = Some(rx);
 
         let auth_token = Arc::new(self.auth_token.clone());
         let expected_path = Arc::new(self.path.clone());
@@ -364,31 +364,24 @@ impl WsListener {
 }
 
 impl TransportListener for WsListener {
-    fn accept(&mut self, slot: &mut ReusableFutureRef<'static, AcceptOutput>) {
-        if !slot.is_empty() {
-            return;
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<AcceptOutput> {
+        if self.cancel_token.is_cancelled() {
+            return Poll::Ready(Err(TunnelError::Shutdown));
         }
 
         if self.incoming_rx.is_none()
             && let Err(e) = self.ensure_server_started()
         {
-            slot.set(move || async move { Err(e) });
-            return;
+            return Poll::Ready(Err(e));
         }
 
-        let rx = Arc::clone(self.incoming_rx.as_ref().unwrap());
-        let cancel = self.cancel_token.clone();
-
-        slot.set(move || async move {
-            let Some(mut guard) = rx.lock().cancel_with(&cancel).await else {
-                return Err(TunnelError::Shutdown);
-            };
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(TunnelError::Shutdown),
-                item = guard.recv() => item.unwrap_or(Err(TunnelError::Shutdown)),
-            }
-        });
+        let Some(rx) = self.incoming_rx.as_mut() else {
+            return Poll::Ready(Err(TunnelError::Shutdown));
+        };
+        match std::task::ready!(rx.poll_recv(cx)) {
+            Some(item) => Poll::Ready(item),
+            None => Poll::Ready(Err(TunnelError::Shutdown)),
+        }
     }
 
     fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, ()> {

@@ -13,6 +13,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
 use crate::consts::DEFAULT_GRACE_PERIOD;
+use crate::core::error::TunnelError;
+use futures_util::FutureExt;
+use reusable_future::{Poll, poll_fn};
+use tokio::pin;
 
 static SHUTDOWN_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -144,6 +148,109 @@ impl<T: 'static> TaskTracker<T> {
             }
         }
         debug!("All tracked tasks completed cleanly");
+    }
+}
+
+/// Supervises a homogeneous group of fallible worker tasks under a root
+/// cancellation token, propagating the first unexpected failure and draining
+/// remaining workers cleanly on exit.
+pub struct WorkerGroup {
+    workers: JoinSet<Result<(), TunnelError>>,
+    cancel_token: CancellationToken,
+    worker_cancel: CancellationToken,
+    cancel_root_on_error: bool,
+}
+
+impl WorkerGroup {
+    /// Creates a new `WorkerGroup` attached to `cancel_token`.
+    pub fn new(cancel_token: CancellationToken, cancel_root_on_error: bool) -> Self {
+        let worker_cancel = cancel_token.child_token();
+        Self {
+            workers: JoinSet::new(),
+            cancel_token,
+            worker_cancel,
+            cancel_root_on_error,
+        }
+    }
+
+    /// Spawns one supervised worker receiving its own child cancellation token.
+    pub fn spawn<F, Fut>(&mut self, factory: F)
+    where
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: Future<Output = Result<(), TunnelError>> + Send + 'static,
+    {
+        let token = self.worker_cancel.child_token();
+        self.workers.spawn(factory(token));
+    }
+
+    /// Waits for either external cancellation or worker termination, cancels the
+    /// worker group, joins all remaining handles, and returns the first fatal error.
+    pub async fn wait(mut self) -> Result<(), TunnelError> {
+        let mut exit_err: Option<TunnelError> = None;
+        let cancelled = self.cancel_token.clone().cancelled_owned();
+        pin!(cancelled);
+
+        poll_fn(|cx| {
+            loop {
+                if cancelled.poll_unpin(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+                match self.workers.poll_join_next(cx) {
+                    Poll::Ready(Some(Ok(Err(TunnelError::Shutdown))))
+                    | Poll::Ready(Some(Ok(Ok(())))) => {
+                        if self.workers.is_empty() {
+                            return Poll::Ready(());
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Some(Ok(Err(err)))) => {
+                        if self.cancel_token.is_cancelled() {
+                            if self.workers.is_empty() {
+                                return Poll::Ready(());
+                            }
+                            continue;
+                        }
+                        if exit_err.is_none() {
+                            exit_err = Some(err);
+                        }
+                        if self.cancel_root_on_error {
+                            self.cancel_token.cancel();
+                        }
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(Some(Err(join_err))) => {
+                        if !self.cancel_token.is_cancelled() && exit_err.is_none() {
+                            exit_err = Some(TunnelError::Internal(format!(
+                                "worker task terminated: {join_err}"
+                            )));
+                            if self.cancel_root_on_error {
+                                self.cancel_token.cancel();
+                            }
+                        }
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(None) => return Poll::Ready(()),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        })
+        .await;
+
+        self.worker_cancel.cancel();
+        while let Some(res) = self.workers.join_next().await {
+            if let Ok(Err(err)) = res
+                && !matches!(err, TunnelError::Shutdown)
+                && !self.cancel_token.is_cancelled()
+                && exit_err.is_none()
+            {
+                exit_err = Some(err);
+            }
+        }
+
+        match exit_err {
+            Some(err) if !matches!(err, TunnelError::Shutdown) => Err(err),
+            _ => Ok(()),
+        }
     }
 }
 

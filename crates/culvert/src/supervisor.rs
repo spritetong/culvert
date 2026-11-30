@@ -6,7 +6,7 @@
 //! with retry supervision and coordinated cancellation.
 //! All comments and docstrings must be in English.
 
-use crate::common::CancellationTokenExt;
+use crate::common::{CancellationTokenExt, WorkerGroup};
 use crate::config::model::{AppConfig, TunnelConfig};
 use crate::consts::DEFAULT_RETRY_DELAY;
 use crate::core::error::TunnelError;
@@ -15,7 +15,6 @@ use crate::server::{ReverseSessionHub, ServerRunner};
 use crate::transport::TransportRegistry;
 use crate::tunnel::cluster::TunnelCluster;
 use std::sync::Arc;
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -72,22 +71,20 @@ impl ClientRunner {
 
     /// Runs all configured client tunnels with retry supervision until `cancel_token` cancels.
     pub async fn run(&self, cancel_token: CancellationToken) -> Result<(), TunnelError> {
-        let mut workers: JoinSet<Result<(), TunnelError>> = JoinSet::new();
-        let child_cancel = cancel_token.child_token();
+        let mut workers = WorkerGroup::new(cancel_token, true);
 
         for (cfg, endpoint_ctx) in &self.tunnels {
             let config = cfg.clone();
             let ctx = endpoint_ctx.clone();
             let registry = Arc::clone(&self.transport_registry);
             let client_uuid = self.client_uuid.clone();
-            let tok = child_cancel.child_token();
 
-            workers.spawn(async move {
+            workers.spawn(|tok| async move {
                 Self::run_tunnel_with_retry(config, ctx, registry, tok, &client_uuid).await
             });
         }
 
-        Self::supervise_workers(workers, cancel_token, child_cancel).await
+        workers.wait().await
     }
 
     /// Supervised retry loop for one `TunnelConfig` cluster.
@@ -138,75 +135,6 @@ impl ClientRunner {
 
         Ok(())
     }
-
-    async fn supervise_workers(
-        mut workers: JoinSet<Result<(), TunnelError>>,
-        cancel_token: CancellationToken,
-        child_cancel: CancellationToken,
-    ) -> Result<(), TunnelError> {
-        let mut exit_err: Option<TunnelError> = None;
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => break,
-                res = workers.join_next(), if !workers.is_empty() => {
-                    match res {
-                        Some(Ok(Err(TunnelError::Shutdown))) => {
-                            if workers.is_empty() {
-                                break;
-                            }
-                        }
-                        Some(Ok(Err(err))) => {
-                            if cancel_token.is_cancelled() {
-                                if workers.is_empty() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            if exit_err.is_none() {
-                                exit_err = Some(err);
-                            }
-                            cancel_token.cancel();
-                            break;
-                        }
-                        Some(Err(join_err)) => {
-                            if !cancel_token.is_cancelled() && exit_err.is_none() {
-                                exit_err = Some(TunnelError::Internal(format!(
-                                    "worker task terminated: {join_err}"
-                                )));
-                                cancel_token.cancel();
-                            }
-                            break;
-                        }
-                        Some(Ok(Ok(()))) => {
-                            if workers.is_empty() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        child_cancel.cancel();
-        while let Some(res) = workers.join_next().await {
-            if let Ok(Err(err)) = res
-                && !matches!(err, TunnelError::Shutdown)
-                && !cancel_token.is_cancelled()
-                && exit_err.is_none()
-            {
-                exit_err = Some(err);
-            }
-        }
-
-        if let Some(err) = exit_err
-            && !matches!(err, TunnelError::Shutdown)
-        {
-            return Err(err);
-        }
-        Ok(())
-    }
 }
 
 /// Top-level supervisor coordinating server ingress and all client tunnel clusters.
@@ -254,8 +182,7 @@ impl TunnelSupervisor {
             ));
         }
 
-        let mut workers: JoinSet<Result<(), TunnelError>> = JoinSet::new();
-        let child_cancel = self.cancel_token.child_token();
+        let mut workers = WorkerGroup::new(self.cancel_token.clone(), true);
 
         if let Some(ref server_cfg) = self.config.server {
             let server_runner = ServerRunner::with_quic_config(
@@ -265,8 +192,7 @@ impl TunnelSupervisor {
                 Arc::clone(&self.transport_registry),
                 Arc::clone(&self.hub),
             );
-            let tok = child_cancel.child_token();
-            workers.spawn(async move { server_runner.run(tok).await });
+            workers.spawn(|tok| async move { server_runner.run(tok).await });
         }
 
         for tunnel_cfg in &self.config.tunnels {
@@ -274,15 +200,14 @@ impl TunnelSupervisor {
             let registry = Arc::clone(&self.transport_registry);
             let endpoint_ctx = EndpointContext::build_for_tunnel(&cfg, &self.config)?;
             let client_uuid = self.client_uuid.clone();
-            let tok = child_cancel.child_token();
 
-            workers.spawn(async move {
+            workers.spawn(|tok| async move {
                 ClientRunner::run_tunnel_with_retry(cfg, endpoint_ctx, registry, tok, &client_uuid)
                     .await
             });
         }
 
-        ClientRunner::supervise_workers(workers, self.cancel_token.clone(), child_cancel).await
+        workers.wait().await
     }
 }
 

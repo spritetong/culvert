@@ -13,4 +13,4 @@ pub mod task;
 pub use auth::AuthToken;
 pub use cancel::{CancelFutureExt, CancellationTokenExt, TimeoutOrCancel};
 pub use net::SocketTuner;
-pub use task::{ShutdownDeadline, TaskTracker};
+pub use task::{ShutdownDeadline, TaskTracker, WorkerGroup};
