@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -22,9 +23,12 @@ pub const DEFAULT_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Filesystem watcher that monitors certificate and key files, aggregating events
 /// through a debounce quiet window to avoid partial-write race conditions.
+/// Owns the debounce task through a child of the caller's cancellation token.
 pub struct CertFileWatcher {
     _watcher: RecommendedWatcher,
     watched_paths: Arc<AHashSet<PathBuf>>,
+    cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
 }
 
 impl CertFileWatcher {
@@ -117,10 +121,15 @@ impl CertFileWatcher {
             }
         }
 
+        // The task observes a child token so dropping this watcher can stop it without
+        // cancelling the caller's token shared with other components.
+        let watcher_cancel = cancel.child_token();
+        let mut task = None;
+
         // Spawn Tokio debouncing task if a Tokio runtime is available
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let cancel_task = cancel.clone();
-            handle.spawn(async move {
+            let cancel_task = watcher_cancel.clone();
+            task = Some(handle.spawn(async move {
                 use futures_util::FutureExt;
                 use reusable_future::{Poll, ReusableFutureRef, poll_fn};
 
@@ -165,18 +174,36 @@ impl CertFileWatcher {
                     info!("Debounce window elapsed; triggering certificate reload");
                     on_reload().await;
                 }
-            });
+            }));
         }
 
         Ok(Self {
             _watcher: watcher,
             watched_paths: watched_set,
+            cancel: watcher_cancel,
+            task,
         })
+    }
+
+    /// Cancels the debounce task and awaits it. The caller's token is left untouched.
+    pub async fn shutdown(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
     }
 
     /// Returns the set of watched file paths.
     pub fn watched_paths(&self) -> &AHashSet<PathBuf> {
         &self.watched_paths
+    }
+}
+
+impl Drop for CertFileWatcher {
+    fn drop(&mut self) {
+        // Abnormal-path signal: never let the debounce task outlive its owner.
+        // Normal shutdown cancels and awaits through `shutdown()`.
+        self.cancel.cancel();
     }
 }
 
@@ -187,6 +214,27 @@ mod tests {
     use notify::event::{
         AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode,
     };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    struct ClosureGuard(Arc<AtomicBool>);
+
+    impl Drop for ClosureGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn watched_file(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("culvert-watcher-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("cert.pem");
+        std::fs::write(&path, b"initial").unwrap();
+        path
+    }
 
     #[test]
     fn test_is_change_event_kind_ignores_non_mutating_access_events() {
@@ -214,5 +262,59 @@ mod tests {
             RemoveKind::File
         )));
         assert!(CertFileWatcher::is_change_event_kind(&EventKind::Any));
+    }
+
+    #[tokio::test]
+    async fn shutdown_awaits_task_without_cancelling_parent_token() {
+        let path = watched_file("shutdown");
+        let cancel = CancellationToken::new();
+        let task_gone = Arc::new(AtomicBool::new(false));
+        let guard = ClosureGuard(Arc::clone(&task_gone));
+        let mut watcher = CertFileWatcher::spawn(
+            vec![path.clone()],
+            Duration::from_millis(10),
+            move || {
+                let _ = &guard;
+                async {}
+            },
+            cancel.clone(),
+        )
+        .unwrap();
+
+        watcher.shutdown().await;
+        assert!(task_gone.load(Ordering::SeqCst));
+        assert!(!cancel.is_cancelled());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn drop_signals_task_exit_without_cancelling_parent_token() {
+        let path = watched_file("drop");
+        let cancel = CancellationToken::new();
+        let task_gone = Arc::new(AtomicBool::new(false));
+        let guard = ClosureGuard(Arc::clone(&task_gone));
+        let watcher = CertFileWatcher::spawn(
+            vec![path.clone()],
+            Duration::from_millis(10),
+            move || {
+                let _ = &guard;
+                async {}
+            },
+            cancel.clone(),
+        )
+        .unwrap();
+
+        drop(watcher);
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while !task_gone.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the watcher must stop its debounce task");
+        assert!(!cancel.is_cancelled());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
     }
 }

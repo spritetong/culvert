@@ -428,6 +428,57 @@ async fn grace_reattach_does_not_lose_slot_cleanup_notification() {
 }
 
 #[tokio::test]
+async fn grace_reattach_full_queue_observes_cancellation() {
+    use culvert::control::FramedControlStream;
+    use culvert::server::reverse::ReattachPayload;
+
+    fn payload() -> ReattachPayload {
+        let (s, _peer) = duplex(256);
+        ReattachPayload {
+            ctrl_stream: Box::new(FramedControlStream::new(Box::new(s))),
+            tunnel_id: None,
+        }
+    }
+
+    let hub = Arc::new(ReverseSessionHub::new());
+    let addr = "127.0.0.1:19092";
+    let grace = hub.register_grace_listener(L4Protocol::Tcp, addr);
+
+    // Fill the 4-slot queue while the receiver is alive but not drained.
+    for _ in 0..4 {
+        let ok = hub
+            .try_reattach_grace_listener(
+                L4Protocol::Tcp,
+                addr,
+                payload(),
+                &CancellationToken::new(),
+            )
+            .await
+            .is_ok();
+        assert!(ok, "first four payloads must fit the grace queue");
+    }
+
+    let cancel = CancellationToken::new();
+    let hub_c = Arc::clone(&hub);
+    let cancel_c = cancel.clone();
+    let reattach = tokio::spawn(async move {
+        hub_c
+            .try_reattach_grace_listener(L4Protocol::Tcp, addr, payload(), &cancel_c)
+            .await
+    });
+    // Let the fifth send enter `reserve()` and return Pending on the full queue.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cancel.cancel();
+
+    let outcome = tokio::time::timeout(Duration::from_millis(200), reattach)
+        .await
+        .expect("full-queue reattach must stop on cancellation")
+        .unwrap();
+    assert!(outcome.is_err());
+    grace.finish();
+}
+
+#[tokio::test]
 async fn grace_slot_replacement_does_not_remove_new_registration() {
     use culvert::control::FramedControlStream;
     use culvert::server::reverse::ReattachPayload;

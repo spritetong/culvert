@@ -7,6 +7,7 @@
 //! coordination, `0xA6` emergency promotion, and bounded grace-period reattachment.
 //! All comments and docstrings must be in English.
 
+use crate::common::CancelFutureExt;
 use crate::consts::{
     ACTIVATE_STREAM_PROMOTE, DEFAULT_RELAY_DRAIN_TIMEOUT, DEFAULT_SESSION_PAIR_TIMEOUT,
     ReverseTiming,
@@ -507,7 +508,7 @@ impl ReverseSessionHub {
         &self,
         protocol: L4Protocol,
         listen_addr: &str,
-        mut payload: ReattachPayload,
+        payload: ReattachPayload,
         cancel_token: &CancellationToken,
     ) -> Result<(), ReattachPayload> {
         let key = MappingSpec::canonical_reverse_key(protocol, listen_addr);
@@ -520,17 +521,18 @@ impl ReverseSessionHub {
                 ),
                 None => return Err(payload),
             };
-            // Pin and enable the Notified waiter BEFORE reading `closed_flag` or calling `tx.send()`
-            // so concurrent cleanup cannot fire `notify_waiters()` before we start awaiting.
+            // Pin and enable the Notified waiter BEFORE reading `closed_flag` or waiting for a
+            // send permit, so concurrent cleanup cannot fire `notify_waiters()` before we await.
             let mut notified = std::pin::pin!(closed_notify.notified());
             notified.as_mut().enable();
             if closed_flag.load(Ordering::Acquire) {
                 continue;
             }
-            match tx.send(payload).await {
-                Ok(()) => return Ok(()),
-                Err(send_err) => {
-                    payload = send_err.0;
+            // `reserve()` keeps `payload` owned by this function while waiting for a free
+            // slot, so cancellation never drops the control stream we must return.
+            let permit = match tx.reserve().cancel_with(cancel_token).await {
+                Some(Ok(permit)) => permit,
+                Some(Err(_)) | None => {
                     if closed_flag.load(Ordering::Acquire) {
                         continue;
                     }
@@ -539,8 +541,11 @@ impl ReverseSessionHub {
                         _ = cancel_token.cancelled() => return Err(payload),
                         () = &mut notified => {}
                     }
+                    continue;
                 }
-            }
+            };
+            permit.send(payload);
+            return Ok(());
         }
     }
 }
@@ -919,7 +924,10 @@ impl ReverseControlSession {
 
         // Generalized 0xA6 promotion extracting an Idle transport straight from Coordinator
         // when no dedicated standby channel exists (single-listener mode without shared tunnel_id).
+        // Require a sink before extracting: without one the peer would turn an idle stream into
+        // a signaling channel with no owner.
         if self.tunnel_id.is_none()
+            && let Some(sink) = self.sig_rx.event_sink()
             && let Ok(Some(mut transport)) = self.coord_target.coord.take_idle_transport().await
         {
             let write_fut = async {
@@ -932,7 +940,6 @@ impl ReverseControlSession {
             if tokio::time::timeout(ReverseTiming::frame_timeout(self.idle_timeout), write_fut)
                 .await
                 .is_ok_and(|r| r.is_ok())
-                && let Some(sink) = self.sig_rx.event_sink()
             {
                 let promoted_handle = SignalingChannel::spawn_with_event_sink(
                     transport.stream,
@@ -944,6 +951,13 @@ impl ReverseControlSession {
                 grace.finish();
                 return true;
             }
+            // The 0xA6 byte may already have reached the peer, which now treats this stream as
+            // a signaling channel. Close it rather than returning it to the relay pool.
+            let _ = tokio::time::timeout(
+                ReverseTiming::frame_timeout(self.idle_timeout),
+                transport.stream.shutdown(),
+            )
+            .await;
         }
 
         let mut deadline = reusable_future::ReusableFutureRef::default();
