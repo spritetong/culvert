@@ -91,9 +91,9 @@ impl<W: TaskWorkflow> TaskPhase<W> {
 
 /// Self-contained recyclable IO Task running a single event loop.
 ///
-/// `CancellationToken` acts as the sole `ForceStop` boundary around `run_loop`,
-/// while idle transport keepalive, ping probing, and dead/expiry cleanup run directly
-/// inside `TaskPhase::Idle`.
+/// `CancellationToken` is observed both around `run_loop` and at every phase
+/// transition; idle transport keepalive, ping probing, and dead/expiry cleanup
+/// run directly inside `TaskPhase::Idle`.
 pub struct IoTask<W: TaskWorkflow> {
     id: TaskId,
     workflow: Arc<W>,
@@ -158,6 +158,10 @@ impl<W: TaskWorkflow> IoTask<W> {
         let mut phase = self.initial_phase.take().unwrap_or(TaskPhase::Empty);
 
         loop {
+            if self.cancel.is_cancelled() {
+                break TaskOutcome::ForceStopped;
+            }
+
             phase = match phase {
                 TaskPhase::Empty => match self.directive_rx.recv().await {
                     // Race recovery: if Coordinator dispatched Assign expecting Idle right after
@@ -363,7 +367,8 @@ impl<W: TaskWorkflow> IoTask<W> {
                     let directive_rx = &mut self.directive_rx;
                     let micro_tx = &self.micro_tx;
                     let (reason, outcome, shutdown_after_close) = poll_fn(|cx| {
-                        loop {
+                        // Prevent starvation: limit number of polls
+                        for _ in 0..100 {
                             if let Poll::Ready(dir) = directive_rx.poll_recv(cx) {
                                 match dir {
                                     Some(TaskDirective::Shutdown) | None => {
@@ -406,6 +411,8 @@ impl<W: TaskWorkflow> IoTask<W> {
                             }
                             return Poll::Pending;
                         }
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
                     })
                     .await;
 
