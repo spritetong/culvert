@@ -6,8 +6,7 @@
 //! All comments and docstrings must be in English.
 
 use bytes::Bytes;
-use futures_core::Stream;
-use futures_sink::Sink;
+use futures_util::{Sink, Stream};
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::task::{Context, Poll};
