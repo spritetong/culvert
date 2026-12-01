@@ -48,7 +48,7 @@ In enterprise production environments and compliant server architectures, standa
 
 - **Minimalist scope**: `culvert` focuses strictly on transparent, reliable, high-throughput TCP and UDP port forwarding (opaque byte streams and `[u16 len | payload]` length-framed datagrams). It intentionally avoids bloated SOCKS5/HTTP proxy semantics, custom encryption layers, or redundant certificate management.
 - **Composable and decoupled**: When application-level authentication, traffic auditing, or access control is required, `culvert` can be chained with established, specialized tools. Each component does one thing well, ensuring high cohesion, loose coupling, and long-term maintainability.
-- **Three independent layers**: frontend (TCP/UDS & per-peer NAT-demuxed UDP port mapping), core (session lifecycle), and backend (uniform relay I/O over WS/WSS/H3/QUIC/UDS) share a neutral `io` vocabulary. `core::serve` selects an I/O pump (`StreamStreamPump`, `DatagramStreamPump`, `StreamDatagramPump`, `DatagramDatagramPump`) by channel kind and never moves bytes itself. See [DESIGN.md §5.7](docs/DESIGN.md#57-three-layer-boundaries-and-the-pump-registry).
+- **Three independent layers**: the frontend (TCP/UDS and per-peer NAT-demuxed UDP port mapping), the Coordinator + IO Task runtime (session lifecycle, resource ownership, relay scheduling, and shutdown), and backend transports (WS/WSS/H3/QUIC/UDS over a uniform relay interface) share a neutral `io` vocabulary. The Coordinator is the only writer of external lifecycle state; each IO Task owns its resources and runs the relay in a hand-written `poll_fn` data-plane loop. See [DESIGN.md §6](docs/DESIGN.md#6-architecture-coordinator-io-task-and-state) and [§8](docs/DESIGN.md#8-relay-implementation).
 
 ---
 
@@ -191,7 +191,7 @@ flowchart LR
 
 ### 1. Build and Install
 
-Prerequisites: Rust 1.85+ (Edition 2024) and a C/C++ build toolchain.
+Prerequisites: Rust 1.100+ (Edition 2024) and a C/C++ build toolchain.
 
 ```bash
 # Clone repository

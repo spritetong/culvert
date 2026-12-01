@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | Document | Technical Design / Architecture Specification |
-| Product | culvert (workspace version 0.3.8, Rust edition 2024, MPL-2.0) |
+| Product | culvert (workspace version 0.4.0, Rust edition 2024, MSRV 1.100, MPL-2.0) |
 | Status | Current — describes the implemented Coordinator + IO Task runtime |
 | Companion documents | [PRD.md](PRD.md), [README.md](../README.md) |
 | Normative source | `crates/culvert/src`, `crates/culvert-cli/src`, `config-example.yaml` |
@@ -44,15 +44,26 @@ certificate management. `platform/` holds OS-level socket primitives,
 
 The v0.4 refactor is defined by one rule:
 
-> **Internal IO units use ordinary `async`/`await`; explicit state machines exist
-> only at lifecycle boundaries.**
+> **Internal IO units use ordinary `async`/`await`; named explicit state machines
+> exist only at lifecycle boundaries.**
 
-Inside an IO Task, connecting, activation, and data transfer are asynchronous
-functions and `poll_fn` loops. A single explicit state machine — the
-`ExternalState` owned by the Coordinator and the paired `TaskPhase<W>` owned by
-the IO Task — describes only the lifecycle phases visible to scheduling and
-shutdown. The goal is not a large number of states or abstractions, but fewer
-simultaneous states, branches, and implicit constraints the reader must hold.
+Connecting and activation are ordinary `async` functions. The one named explicit
+state machine is the lifecycle model: `TunnelPhase`, `ExternalState` owned by the
+Coordinator, and the paired `TaskPhase<W>` owned by the IO Task. It describes only
+phases visible to scheduling and shutdown.
+
+The `poll_fn` loops relevant here are implementation details, not additional
+lifecycle states:
+
+- The Coordinator polls cancellation, microtasks, dial completions, task
+  completions, the drain deadline, and external events in a fixed priority order
+  (§6.2). It is a polling primitive, not a state machine.
+- The `ActiveStage` relay hot path is a hand-written `poll_fn` over per-direction
+  buffers and half-close flags (§8). Its state is local to one job, invisible to
+  scheduling and shutdown, and deliberately not a `tokio::select!`.
+
+The goal is not a large number of states or abstractions, but fewer simultaneous
+states, branches, and implicit constraints the reader must hold.
 
 ### 1.2 What the previous architecture got wrong
 
@@ -451,8 +462,9 @@ The server caps `auth_len` at 1024 bytes and `meta_len` at 65536 bytes.
 **Internal state** belongs to the IO Task: read/write futures, pending buffers
 and flush progress, TCP EOF and half-close handling, transport activity clocks
 and keepalive probes, local errors, and waker state. Rust `async`/`await` and
-`Future` manage this state; the design does not build a second explicit state
-machine for it.
+`Future` manage this state; the design does not build a second *named lifecycle*
+state machine for it. The hot-path `poll_fn` loops (§8) hold local buffers and
+wakers only; they never become schedulable or shutdown-visible states.
 
 **External state** is owned by the Coordinator and describes the lifecycle
 phase and resource ownership visible to scheduling and shutdown:
@@ -487,16 +499,25 @@ The Coordinator is the only writer of external state. It:
 It does **not** perform TCP/QUIC IO, manage buffers, schedule each read/write,
 or implement protocol handling. Microtask handling is strictly synchronous:
 every `Microtask` mutates `StateEngine` and replies through non-blocking
-`oneshot` / `mpsc` operations, never `.await`. This is what lets the accept loop
+`oneshot` / `mpsc` operations, never `.await`. This is what lets the event loop
 be bounded without wrapping every Coordinator call in a defensive timeout.
 
-The event loop uses two channels and one biased `select!`:
+The event loop is a single `poll_fn`, not a `select!`. Each iteration first
+drains `micro_rx` with `try_recv()` and refills background dial slots, then polls
+six sources in this fixed order:
 
-- `micro_rx` (unbounded): high-priority, synchronous state synchronization;
-  drained with `while let Ok` at the top of every iteration.
-- `event_rx` (bounded, capacity 1024): external `assign`, `prewarm`,
-  `supply_transport`, queries, and shutdown requests.
-- cancel, dial completion, task completion, and drain deadline branches.
+1. **Cancellation** — the owned `CancellationToken` future; begins force stop.
+2. **Microtask** — one `micro_rx` message, followed by a full synchronous drain.
+3. **Dial** — a completed background dial or an elapsed retry deadline.
+4. **JoinSet** — a completed IO Task report.
+5. **Drain timeout** — an expired drain window; warns and force-stops.
+6. **External event** — one `event_rx` message.
+
+`micro_rx` is unbounded (high-priority state synchronization); `event_rx` is
+bounded to 1024 (`assign`, `prewarm`, `supply_transport`, queries, shutdown).
+Each ready branch performs one step and returns `Poll::Ready(())`, so the outer
+loop re-checks from the top. `Poll::Pending` is returned only when all six
+sources are pending; wakers come from the polled futures themselves.
 
 The Coordinator must not become a new bottleneck: resource acquisition,
 activation handshakes, keepalive probes, and relay branches run inside IO Tasks,
@@ -547,7 +568,7 @@ lifetime. This architecture therefore has no standalone `TransportPool` actor:
 - Idle pre-warmed or inbound streams live in `TaskPhase::Idle` and run their own
   keepalive, activity clock, age limit, and eviction.
 - Forward background dialing is driven by the embedded `DialDriver` inside the
-  Coordinator's `select!`.
+  Coordinator's `poll_fn` loop.
 - On `Assign`, an `Idle` task hands its stream directly to `Connecting`; if the
   stream died locally in the same instant, it enters `Connecting` with
   `transport: None` and the Coordinator supplies a replacement.

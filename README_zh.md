@@ -43,7 +43,7 @@
 
 - **最小职责原则**：`culvert` 专注于提供底层透明、低延迟、高吞吐的 TCP 与 UDP 端口转发（Opaque Byte Stream 与 `[u16 len | payload]` 长度定界数据报），不内置复杂的 SOCKS5/HTTP 业务代理，不包含多余的应用层私有协议。
 - **灵活串接与解耦**：需要上层鉴权、应用协议解析、流量审计或访问控制？只需利用标准网络栈将 `culvert` 与专业的第三方服务或工具串联即可。各个组件各司其职，保证系统架构的高内聚、低耦合与长久可维护性。
-- **三层完全独立**：前端（TCP/UDS 与按源地址 NAT 解复用的 UDP 端口映射服务）、core（隧道会话生命周期）、后端（WS/WSS/H3/QUIC/UDS 的统一中继 I/O）共用中立的 `io` 词汇层；`core::serve` 按通道类型查表选择 I/O pump（`StreamStreamPump`、`DatagramStreamPump`、`StreamDatagramPump`、`DatagramDatagramPump`），自身不搬运字节。详见 [DESIGN.md §5.7](docs/DESIGN.md#57-three-layer-boundaries-and-the-pump-registry)。
+- **三层完全独立**：前端（TCP/UDS 与按源地址 NAT 解复用的 UDP 端口映射）、Coordinator + IO Task 运行时（会话生命周期、资源归属、中继调度与关停）、后端传输（WS/WSS/H3/QUIC/UDS 的统一中继接口）共用中立的 `io` 词汇层。Coordinator 是外部生命周期状态的唯一写入者，每个 IO Task 独占自己的资源，并在手写 `poll_fn` 数据平面循环中运行中继。详见 [DESIGN.md §6](docs/DESIGN.md#6-architecture-coordinator-io-task-and-state) 与 [§8](docs/DESIGN.md#8-relay-implementation)。
 
 ---
 
@@ -186,7 +186,7 @@ flowchart LR
 
 ### 1. 编译安装
 
-运行环境要求：Rust 1.85+（Edition 2024）与 C/C++ 工具链。
+运行环境要求：Rust 1.100+（Edition 2024）与 C/C++ 工具链。
 
 ```bash
 # 克隆仓库

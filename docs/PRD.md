@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | Document | Product Requirements Document |
-| Product | culvert (workspace version 0.3.8) |
+| Product | culvert (workspace version 0.4.0) |
 | Status | Current — describes the implemented behavior |
 | Scope | `crates/culvert` (library) and `crates/culvert-cli` (binary) |
 | Source of truth | Source code, `config-example.yaml`, and the test suites under `crates/culvert/tests` |
