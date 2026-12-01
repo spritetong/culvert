@@ -44,6 +44,11 @@ impl CertFileWatcher {
 
     /// Creates and spawns a debounced file watcher for the provided target paths.
     /// When changes are detected and settle after `debounce_interval`, `on_reload` is invoked.
+    ///
+    /// The callback is polled by the watcher task and is dropped when the watcher is dropped
+    /// or the supplied token is cancelled, including while a reload is in progress. Callers
+    /// must keep reload state self-consistent across cancellation; the built-in reloads
+    /// update atomically with no suspension point.
     pub fn spawn<F, Fut>(
         paths: Vec<PathBuf>,
         debounce_interval: Duration,
@@ -172,7 +177,14 @@ impl CertFileWatcher {
                 .await
                 {
                     info!("Debounce window elapsed; triggering certificate reload");
-                    on_reload().await;
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancelled => {
+                            debug!("Certificate watcher cancelled during reload; exiting");
+                            break;
+                        }
+                        () = on_reload() => {}
+                    }
                 }
             }));
         }
@@ -214,14 +226,33 @@ mod tests {
     use notify::event::{
         AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode,
     };
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
     struct ClosureGuard(Arc<AtomicBool>);
 
     impl Drop for ClosureGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct PendingReload(Arc<AtomicBool>);
+
+    impl Future for PendingReload {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+
+    impl Drop for PendingReload {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
@@ -314,6 +345,70 @@ mod tests {
         .await
         .expect("dropping the watcher must stop its debounce task");
         assert!(!cancel.is_cancelled());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drops_pending_reload() {
+        let path = watched_file("reload_shutdown");
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let reload_dropped = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::clone(&reload_dropped);
+        let mut watcher = CertFileWatcher::spawn(
+            vec![path.clone()],
+            Duration::from_millis(10),
+            move || {
+                let _ = started_tx.send(());
+                PendingReload(Arc::clone(&dropped))
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+        std::fs::write(&path, b"changed").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("reload must start after the debounce window")
+            .expect("started channel must stay open");
+
+        watcher.shutdown().await;
+        assert!(reload_dropped.load(Ordering::SeqCst));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn drop_cancels_pending_reload() {
+        let path = watched_file("reload_drop");
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let reload_dropped = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::clone(&reload_dropped);
+        let watcher = CertFileWatcher::spawn(
+            vec![path.clone()],
+            Duration::from_millis(10),
+            move || {
+                let _ = started_tx.send(());
+                PendingReload(Arc::clone(&dropped))
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+        std::fs::write(&path, b"changed").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("reload must start after the debounce window")
+            .expect("started channel must stay open");
+
+        drop(watcher);
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while !reload_dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the watcher must drop the pending reload future");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(path.parent().unwrap());
     }
