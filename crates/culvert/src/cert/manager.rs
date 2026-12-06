@@ -66,10 +66,10 @@ impl CertManager {
         }
     }
 
-    /// Starts filesystem watching for all registered certificate and CA files,
-    /// and schedules a delayed full refresh. Idempotent once started.
-    pub fn start(&self, cancel: CancellationToken) -> Result<(), TunnelError> {
-        self.inner.watcher.start(cancel)
+    /// Synchronizes any pending filesystem watches and triggers an immediate full reload
+    /// of all registered certificates and CAs.
+    pub fn refresh_all(&self) -> Result<(), TunnelError> {
+        self.inner.watcher.refresh_all()
     }
 
     /// Stops the underlying file watcher and awaits its background task.
@@ -125,20 +125,26 @@ impl CertManager {
         }
 
         let mut slots = Vec::with_capacity(certs.len());
+        let mut digests_list = Vec::with_capacity(certs.len());
         for entry in certs {
             let cert_bytes = FileWatcher::read_bytes(&entry.certificate)?;
             let key_bytes = FileWatcher::read_bytes(&entry.key)?;
             let initial_key = CertReader::parse_server_credentials(&cert_bytes, &key_bytes)?;
+            digests_list.push(vec![
+                FileWatcher::digest(&cert_bytes),
+                FileWatcher::digest(&key_bytes),
+            ]);
             slots.push((initial_key, entry.server_names.clone(), entry.default));
         }
 
         let resolver = Arc::new(DynamicCertResolver::new_sni(slots, strict_sni));
-        for (slot_idx, entry) in certs.iter().enumerate() {
+        for ((slot_idx, entry), digests) in certs.iter().enumerate().zip(digests_list) {
             self.watch_server_cert_slot(
                 &resolver,
                 slot_idx,
                 entry.certificate.clone(),
                 entry.key.clone(),
+                digests,
             );
         }
 
@@ -146,7 +152,7 @@ impl CertManager {
     }
 
     /// Registers a server certificate and private key pair, validating initial credentials
-    /// immediately and deferring filesystem watching until `CertManager::start` is called.
+    /// immediately and registering it for hot-reloading.
     pub fn register_server_cert(
         &self,
         cert_path: PathBuf,
@@ -156,8 +162,12 @@ impl CertManager {
         let cert_bytes = FileWatcher::read_bytes(&cert_path)?;
         let key_bytes = FileWatcher::read_bytes(&key_path)?;
         let initial_key = CertReader::parse_server_credentials(&cert_bytes, &key_bytes)?;
+        let digests = vec![
+            FileWatcher::digest(&cert_bytes),
+            FileWatcher::digest(&key_bytes),
+        ];
         let resolver = Arc::new(DynamicCertResolver::new(initial_key));
-        self.watch_server_cert_slot(&resolver, 0, cert_path, key_path);
+        self.watch_server_cert_slot(&resolver, 0, cert_path, key_path, digests);
         Ok(resolver)
     }
 
@@ -167,13 +177,17 @@ impl CertManager {
         slot_idx: usize,
         cert_path: PathBuf,
         key_path: PathBuf,
+        initial_digests: Vec<u64>,
     ) {
         let resolver_weak = Arc::downgrade(resolver);
         let event_bus = self.inner.event_bus.clone();
         let cp = cert_path.clone();
         let kp = key_path.clone();
 
-        self.inner.watcher.register(vec![cert_path, key_path], move |files| {
+        self.inner.watcher.register_with_digests(
+            vec![cert_path, key_path],
+            Some(initial_digests),
+            move |files| {
             let Some(resolver) = resolver_weak.upgrade() else {
                 return false;
             };
@@ -219,13 +233,16 @@ impl CertManager {
     ) -> Result<Arc<DynamicClientCertVerifier>, TunnelError> {
         let ca_bytes = FileWatcher::read_bytes(&ca_path)?;
         let initial_verifier = Self::build_client_verifier_from_bytes(&ca_bytes, client_auth_mode)?;
+        let digests = vec![FileWatcher::digest(&ca_bytes)];
         let verifier = Arc::new(DynamicClientCertVerifier::new(initial_verifier));
 
         let verifier_weak = Arc::downgrade(&verifier);
         let event_bus = self.inner.event_bus.clone();
         let p = ca_path.clone();
 
-        self.inner.watcher.register(vec![ca_path], move |files| {
+        self.inner
+            .watcher
+            .register_with_digests(vec![ca_path], Some(digests), move |files| {
             let Some(verifier) = verifier_weak.upgrade() else {
                 return false;
             };
@@ -297,6 +314,10 @@ impl CertManager {
         let cert_bytes = FileWatcher::read_bytes(&cert_path)?;
         let key_bytes = FileWatcher::read_bytes(&key_path)?;
         let initial_key = CertReader::parse_server_credentials(&cert_bytes, &key_bytes)?;
+        let digests = vec![
+            FileWatcher::digest(&cert_bytes),
+            FileWatcher::digest(&key_bytes),
+        ];
         let resolver = Arc::new(DynamicClientCertResolver::new(initial_key));
 
         let resolver_weak = Arc::downgrade(&resolver);
@@ -304,7 +325,10 @@ impl CertManager {
         let cp = cert_path.clone();
         let kp = key_path.clone();
 
-        self.inner.watcher.register(vec![cert_path, key_path], move |files| {
+        self.inner.watcher.register_with_digests(
+            vec![cert_path, key_path],
+            Some(digests),
+            move |files| {
             let Some(resolver) = resolver_weak.upgrade() else {
                 return false;
             };
@@ -350,13 +374,16 @@ impl CertManager {
     ) -> Result<Arc<DynamicServerCertVerifier>, TunnelError> {
         let ca_bytes = FileWatcher::read_bytes(&ca_path)?;
         let initial_verifier = Self::build_server_verifier_from_bytes(&ca_bytes)?;
+        let digests = vec![FileWatcher::digest(&ca_bytes)];
         let verifier = Arc::new(DynamicServerCertVerifier::new(initial_verifier));
 
         let verifier_weak = Arc::downgrade(&verifier);
         let event_bus = self.inner.event_bus.clone();
         let p = ca_path.clone();
 
-        self.inner.watcher.register(vec![ca_path], move |files| {
+        self.inner
+            .watcher
+            .register_with_digests(vec![ca_path], Some(digests), move |files| {
             let Some(verifier) = verifier_weak.upgrade() else {
                 return false;
             };
@@ -470,18 +497,8 @@ mod tests {
         let resolver = manager
             .register_server_cert(cert_path.clone(), key_path.clone(), cancel.clone())
             .unwrap();
-        manager.start(cancel.clone()).unwrap();
-
-        // Wait for initial delayed full refresh triggered by start()
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(CertEvent::ServerCertReloaded { .. }) = rx.recv().await {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("Expected initial full-refresh ServerCertReloaded after start()");
+        // Wait for deferred SyncWatches debounce to install the OS watcher
+        tokio::time::sleep(Duration::from_millis(150)).await;
 
         let initial_der = resolver.current().cert[0].to_vec();
 
@@ -510,7 +527,7 @@ mod tests {
             "Certificate must be updated after reload"
         );
 
-        cancel.cancel();
+        manager.shutdown().await;
     }
 
     #[tokio::test]
@@ -530,7 +547,7 @@ mod tests {
         let resolver = manager
             .register_server_cert(cert_path.clone(), key_path.clone(), cancel.clone())
             .unwrap();
-        manager.start(cancel.clone()).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
 
         let initial_der = resolver.current().cert[0].to_vec();
 
@@ -558,7 +575,7 @@ mod tests {
             "Original certificate must be preserved on reload failure"
         );
 
-        cancel.cancel();
+        manager.shutdown().await;
     }
 
     #[tokio::test]
@@ -578,18 +595,7 @@ mod tests {
         let resolver = manager
             .register_server_cert(cert_path.clone(), key_path.clone(), cancel.clone())
             .unwrap();
-        manager.start(cancel.clone()).unwrap();
-
-        // Drain initial delayed full refresh
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(CertEvent::ServerCertReloaded { .. }) = rx.recv().await {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("Expected initial full-refresh ServerCertReloaded after start()");
+        tokio::time::sleep(Duration::from_millis(150)).await;
 
         let initial_der = resolver.current().cert[0].to_vec();
 
@@ -624,7 +630,7 @@ mod tests {
             "Certificate must be updated after atomic move replace"
         );
 
-        cancel.cancel();
+        manager.shutdown().await;
     }
 
     #[tokio::test]
@@ -644,18 +650,7 @@ mod tests {
         let resolver = manager
             .register_server_cert(cert_path.clone(), key_path.clone(), cancel.clone())
             .unwrap();
-        manager.start(cancel.clone()).unwrap();
-
-        // Drain initial delayed full refresh
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(CertEvent::ServerCertReloaded { .. }) = rx.recv().await {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("Expected initial full-refresh ServerCertReloaded after start()");
+        tokio::time::sleep(Duration::from_millis(150)).await;
 
         let initial_der = resolver.current().cert[0].to_vec();
 
@@ -694,7 +689,7 @@ mod tests {
             "Certificate must be updated after delete and rename"
         );
 
-        cancel.cancel();
+        manager.shutdown().await;
     }
 
     #[test]
@@ -717,22 +712,11 @@ mod tests {
 
         let manager = CertManager::with_debounce_interval(Duration::from_millis(100));
         let mut rx = manager.subscribe_events();
-        let cancel = CancellationToken::new();
 
         let resolver = manager
             .register_client_cert(cert_path.clone(), key_path.clone())
             .unwrap();
-        manager.start(cancel.clone()).unwrap();
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(CertEvent::ClientCertReloaded { .. }) = rx.recv().await {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("Expected initial full-refresh ClientCertReloaded after start()");
+        tokio::time::sleep(Duration::from_millis(150)).await;
 
         let initial_der = resolver.current().cert[0].to_vec();
 
@@ -753,7 +737,7 @@ mod tests {
         let updated_der = resolver.current().cert[0].to_vec();
         assert_ne!(initial_der, updated_der);
 
-        cancel.cancel();
+        manager.shutdown().await;
     }
 
     #[tokio::test]
@@ -765,12 +749,10 @@ mod tests {
 
         let manager = CertManager::with_debounce_interval(Duration::from_millis(100));
         let mut rx = manager.subscribe_events();
-        let cancel = CancellationToken::new();
 
-        // Start before registering (simulates client connectors built after supervisor start)
-        manager.start(cancel.clone()).unwrap();
-
+        // Register a second path after the first one is already active
         let verifier = manager.register_server_ca(ca_path.clone()).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
         let initial_ptr = Arc::as_ptr(&verifier.current()) as *const () as usize;
 
         let (ca2, _) = generate_cert_and_key();
@@ -789,6 +771,64 @@ mod tests {
         let updated_ptr = Arc::as_ptr(&verifier.current()) as *const () as usize;
         assert_ne!(initial_ptr, updated_ptr);
 
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_cert_manager_refresh_all_and_shutdown_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert1, key1) = generate_cert_and_key();
+        let cert_path = dir.path().join("srv.crt");
+        let key_path = dir.path().join("srv.key");
+        std::fs::write(&cert_path, &cert1).unwrap();
+        std::fs::write(&key_path, &key1).unwrap();
+
+        let manager = CertManager::with_debounce_interval(Duration::from_millis(200));
+        let mut rx = manager.subscribe_events();
+        let cancel = CancellationToken::new();
+
+        let resolver = manager
+            .register_server_cert(cert_path.clone(), key_path.clone(), cancel.clone())
+            .unwrap();
+        // Cancelling caller token must NOT stop the manager's internal watcher
         cancel.cancel();
+
+        let initial_der = resolver.current().cert[0].to_vec();
+        let (cert2, key2) = generate_cert_and_key();
+        std::fs::write(&cert_path, &cert2).unwrap();
+        std::fs::write(&key_path, &key2).unwrap();
+
+        // Deterministic refresh_all() immediately updates and installs watches
+        manager.refresh_all().unwrap();
+        assert_ne!(resolver.current().cert[0].to_vec(), initial_der);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CertEvent::ServerCertReloaded { .. })
+        ));
+
+        // Explicit shutdown + subsequent registration must restart watcher cleanly
+        manager.shutdown().await;
+        let resolver2 = manager
+            .register_server_cert(cert_path.clone(), key_path.clone(), CancellationToken::new())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let der2 = resolver2.current().cert[0].to_vec();
+        let (cert3, key3) = generate_cert_and_key();
+        std::fs::write(&cert_path, &cert3).unwrap();
+        std::fs::write(&key_path, &key3).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(CertEvent::ServerCertReloaded { .. }) = rx.recv().await {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Expected ServerCertReloaded after shutdown and restart");
+        assert_ne!(resolver2.current().cert[0].to_vec(), der2);
+
+        manager.shutdown().await;
     }
 }

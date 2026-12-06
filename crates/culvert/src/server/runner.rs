@@ -136,9 +136,6 @@ impl ServerRunner {
             prepared.push((spec, listener, listener_cancel));
         }
 
-        // Start certificate file watching only after all listeners have read their certificates.
-        crate::cert::CertManager::global().start(cancel_token)?;
-
         let forward_workflow = ServerForwardWorkflow::new(
             self.config.default_target.clone(),
             heartbeat_interval,

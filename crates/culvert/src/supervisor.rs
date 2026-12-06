@@ -71,7 +71,6 @@ impl ClientRunner {
 
     /// Runs all configured client tunnels with retry supervision until `cancel_token` cancels.
     pub async fn run(&self, cancel_token: CancellationToken) -> Result<(), TunnelError> {
-        crate::cert::CertManager::global().start(cancel_token.clone())?;
         let mut workers = WorkerGroup::new(cancel_token, true);
 
         for (cfg, endpoint_ctx) in &self.tunnels {
@@ -206,10 +205,6 @@ impl TunnelSupervisor {
                 ClientRunner::run_tunnel_with_retry(cfg, endpoint_ctx, registry, tok, &client_uuid)
                     .await
             });
-        }
-
-        if !has_server {
-            crate::cert::CertManager::global().start(self.cancel_token.clone())?;
         }
 
         workers.wait().await

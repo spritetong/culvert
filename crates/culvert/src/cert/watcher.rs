@@ -5,8 +5,9 @@
 //! File system watcher with asynchronous debouncing for certificate hot-reloading.
 //! All comments and docstrings must be in English.
 
-use ahash::{AHashMap, AHashSet};
+use ahash::{AHashMap, AHashSet, AHasher};
 use parking_lot::{Mutex, RwLock};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,15 +27,26 @@ type BytesCallback = Box<dyn FnMut(&[Vec<u8>]) -> bool + Send + 'static>;
 
 struct WatchGroup {
     paths: Vec<PathBuf>,
+    last_digests: Option<Vec<u64>>,
     on_bytes: BytesCallback,
 }
 
-struct FileWatcherRuntime {
+enum WatchSignal {
+    SyncWatches,
+    Paths(Vec<PathBuf>),
+}
+
+struct FsWatcherState {
     watcher: RecommendedWatcher,
     watched_paths: Arc<RwLock<AHashSet<PathBuf>>>,
     watched_dirs: AHashSet<PathBuf>,
+}
+
+struct FileWatcherRuntime {
+    tx: mpsc::UnboundedSender<WatchSignal>,
+    fs_state: Arc<Mutex<Option<FsWatcherState>>>,
     cancel: CancellationToken,
-    task: Option<JoinHandle<()>>,
+    task: JoinHandle<()>,
 }
 
 /// Deduplicated, format-agnostic file watcher that monitors registered file groups
@@ -47,7 +59,7 @@ pub struct FileWatcher {
 
 impl FileWatcher {
     /// Creates an idle `FileWatcher` with the given debounce interval.
-    /// Registered groups are not watched on disk until `start` is called.
+    /// Automatically starts watching on the first `register()` call inside a Tokio runtime.
     pub fn new(debounce_interval: Duration) -> Self {
         Self {
             debounce_interval,
@@ -75,12 +87,32 @@ impl FileWatcher {
         })
     }
 
+    /// Computes a fast non-cryptographic digest of raw file bytes for change detection.
+    pub fn digest(bytes: &[u8]) -> u64 {
+        let mut hasher = AHasher::default();
+        bytes.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Registers a group of file paths to be watched together.
-    /// When any file in the group changes (or on the initial post-start refresh),
-    /// `on_bytes` is invoked with the latest raw bytes of all files in `paths` order.
-    /// Returning `false` from `on_bytes` unregisters the group.
+    /// Automatically starts the internal watcher task on first registration and resets
+    /// the debounce timer to defer OS filesystem watch installation until debounce expiry
+    /// or `refresh_all()`. Returning `false` from `on_bytes` unregisters the group.
     pub fn register<F>(&self, paths: Vec<PathBuf>, on_bytes: F)
     where
+        F: FnMut(&[Vec<u8>]) -> bool + Send + 'static,
+    {
+        self.register_with_digests(paths, None, on_bytes);
+    }
+
+    /// Registers a group of file paths along with their initial content digests so that
+    /// any rotation occurring before OS watch installation is detected on debounce expiry.
+    pub fn register_with_digests<F>(
+        &self,
+        paths: Vec<PathBuf>,
+        initial_digests: Option<Vec<u64>>,
+        on_bytes: F,
+    ) where
         F: FnMut(&[Vec<u8>]) -> bool + Send + 'static,
     {
         let canonical_paths: Vec<PathBuf> = paths
@@ -88,181 +120,221 @@ impl FileWatcher {
             .map(|p| Self::canonicalize_path(&p))
             .collect();
         self.groups.lock().push(WatchGroup {
-            paths: canonical_paths.clone(),
+            paths: canonical_paths,
+            last_digests: initial_digests,
             on_bytes: Box::new(on_bytes),
         });
 
-        // If already running (e.g., client connector created after start()),
-        // dynamically register any newly introduced paths and parent directories.
-        let mut runtime_guard = self.runtime.lock();
-        if let Some(rt) = runtime_guard.as_mut() {
-            let mut watched = rt.watched_paths.write();
-            for can in canonical_paths {
-                watched.insert(can.clone());
-                let dir = can
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| can.clone());
-                if !rt.watched_dirs.contains(&dir) && dir.exists() {
-                    if let Err(err) = rt.watcher.watch(&dir, RecursiveMode::NonRecursive) {
-                        warn!("Failed to watch directory {:?}: {}", dir, err);
-                    } else {
-                        debug!("Dynamically watching directory for file changes: {:?}", dir);
-                        rt.watched_dirs.insert(dir);
-                    }
-                }
-            }
+        if let Some(tx) = self.ensure_started() {
+            let _ = tx.send(WatchSignal::SyncWatches);
         }
     }
 
-    /// Starts filesystem watching for all registered file groups and schedules
-    /// a delayed full refresh after `debounce_interval`. Idempotent once started.
-    pub fn start(&self, cancel: CancellationToken) -> Result<(), TunnelError> {
+    /// Ensures the internal watcher task is running (if a Tokio runtime is available)
+    /// and returns a clone of its control channel sender.
+    fn ensure_started(&self) -> Option<mpsc::UnboundedSender<WatchSignal>> {
         let mut runtime_guard = self.runtime.lock();
-        if runtime_guard.is_some() {
-            return Ok(());
-        }
-
-        let mut canonical_paths = AHashSet::new();
-        let mut watch_dirs = AHashSet::new();
-        let has_initial_groups;
+        if let Some(rt) = runtime_guard.as_ref()
+            && !rt.task.is_finished()
+            && !rt.tx.is_closed()
         {
-            let groups = self.groups.lock();
-            has_initial_groups = !groups.is_empty();
-            for group in groups.iter() {
-                for can in &group.paths {
-                    canonical_paths.insert(can.clone());
-                    if let Some(parent) = can.parent() {
-                        watch_dirs.insert(parent.to_path_buf());
-                    } else {
-                        watch_dirs.insert(can.clone());
-                    }
-                }
-            }
+            return Some(rt.tx.clone());
         }
+        // Previous runtime exited or its Tokio runtime was dropped; clear and respawn.
+        *runtime_guard = None;
 
-        let watched_set = Arc::new(RwLock::new(canonical_paths));
-        let watched_set_clone = Arc::clone(&watched_set);
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let (tx, mut rx) = mpsc::unbounded_channel::<WatchSignal>();
+        let fs_state: Arc<Mutex<Option<FsWatcherState>>> = Arc::new(Mutex::new(None));
+        let watcher_cancel = CancellationToken::new();
 
-        let mut watcher = RecommendedWatcher::new(
-            move |res: Result<Event, notify::Error>| match res {
-                Ok(event) => {
-                    if !CertFileWatcher::is_change_event_kind(&event.kind) {
-                        return;
-                    }
-                    let mut matched = Vec::new();
-                    let watched_guard = watched_set_clone.read();
-                    for ep in &event.paths {
-                        let can_ep = ep.canonicalize().unwrap_or_else(|_| ep.clone());
-                        for wp in watched_guard.iter() {
-                            if wp == ep
-                                || wp == &can_ep
-                                || (wp.file_name().is_some() && wp.file_name() == ep.file_name())
-                            {
-                                matched.push(wp.clone());
-                            }
-                        }
-                    }
-                    if !matched.is_empty() {
-                        debug!("Observed watched filesystem event: {:?}", event.kind);
-                        let _ = tx.send(matched);
-                    }
-                }
-                Err(err) => {
-                    warn!("Filesystem watcher encountered an error: {}", err);
-                }
-            },
-            notify::Config::default(),
-        )
-        .map_err(|e| TunnelError::Tls(format!("Failed to initialize file watcher: {}", e)))?;
-
-        let mut active_dirs = AHashSet::new();
-        for dir in watch_dirs {
-            if dir.exists() {
-                watcher
-                    .watch(&dir, RecursiveMode::NonRecursive)
-                    .map_err(|e| {
-                        TunnelError::Tls(format!("Failed to watch directory {:?}: {}", dir, e))
-                    })?;
-                debug!("Watching directory for file changes: {:?}", dir);
-                active_dirs.insert(dir);
-            }
-        }
-
-        let watcher_cancel = cancel.child_token();
         let debounce_interval = self.debounce_interval;
         let groups = Arc::clone(&self.groups);
-        let mut task = None;
+        let fs_state_task = Arc::clone(&fs_state);
+        let tx_watcher = tx.clone();
+        let cancel_task = watcher_cancel.clone();
 
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let cancel_task = watcher_cancel.clone();
-            task = Some(handle.spawn(async move {
-                use futures_util::FutureExt;
-                use reusable_future::{Poll, ReusableFutureRef, poll_fn};
+        let task = handle.spawn(async move {
+            use futures_util::FutureExt;
+            use reusable_future::{Poll, ReusableFutureRef, poll_fn};
 
-                let cancelled = cancel_task.cancelled_owned();
-                tokio::pin!(cancelled);
-                let mut debounce_sleep: ReusableFutureRef<'static, ()> =
-                    ReusableFutureRef::default();
-                let mut rx_open = true;
+            let cancelled = cancel_task.cancelled_owned();
+            tokio::pin!(cancelled);
+            let mut debounce_sleep: ReusableFutureRef<'static, ()> = ReusableFutureRef::default();
+            let mut rx_open = true;
+            let mut pending_sync = false;
+            let mut dirty_paths: AHashSet<PathBuf> = AHashSet::new();
 
-                // Schedule a delayed full refresh right after start() to catch any changes
-                // that occurred between initial synchronous read and watcher startup.
-                let mut pending_full = has_initial_groups;
-                let mut dirty_paths: AHashSet<PathBuf> = AHashSet::new();
-                if has_initial_groups {
-                    debounce_sleep.set(|| {
-                        tokio::time::sleep_until(tokio::time::Instant::now() + debounce_interval)
-                    });
-                }
-
-                while poll_fn(|cx| {
-                    loop {
-                        if cancelled.as_mut().poll(cx).is_ready() {
-                            debug!("FileWatcher task received cancellation; exiting");
-                            return Poll::Ready(false);
-                        }
-                        if rx_open {
-                            match rx.poll_recv(cx) {
-                                Poll::Ready(Some(paths)) => {
-                                    dirty_paths.extend(paths);
-                                    let new_deadline =
-                                        tokio::time::Instant::now() + debounce_interval;
-                                    debounce_sleep
-                                        .set(|| tokio::time::sleep_until(new_deadline));
-                                    debug!(
-                                        "File change event received; debounce timer reset to {:?}",
-                                        debounce_interval
-                                    );
-                                    continue;
-                                }
-                                Poll::Ready(None) => rx_open = false,
-                                Poll::Pending => {}
-                            }
-                        }
-                        if debounce_sleep.poll_unpin(cx).is_ready() {
-                            return Poll::Ready(true);
-                        }
-                        return Poll::Pending;
+            while poll_fn(|cx| {
+                loop {
+                    if cancelled.as_mut().poll(cx).is_ready() {
+                        debug!("FileWatcher task received cancellation; exiting");
+                        return Poll::Ready(false);
                     }
-                })
-                .await
-                {
-                    let is_full = std::mem::take(&mut pending_full);
-                    let dirty = std::mem::take(&mut dirty_paths);
-                    Self::dispatch_reload(&groups, is_full, &dirty);
+                    if rx_open {
+                        match rx.poll_recv(cx) {
+                            Poll::Ready(Some(signal)) => {
+                                match signal {
+                                    WatchSignal::SyncWatches => {
+                                        pending_sync = true;
+                                    }
+                                    WatchSignal::Paths(paths) => {
+                                        dirty_paths.extend(paths);
+                                    }
+                                }
+                                let new_deadline = tokio::time::Instant::now() + debounce_interval;
+                                debounce_sleep.set(|| tokio::time::sleep_until(new_deadline));
+                                continue;
+                            }
+                            Poll::Ready(None) => rx_open = false,
+                            Poll::Pending => {}
+                        }
+                    }
+                    if debounce_sleep.poll_unpin(cx).is_ready() {
+                        return Poll::Ready(true);
+                    }
+                    return Poll::Pending;
                 }
-            }));
-        }
+            })
+            .await
+            {
+                let did_sync = std::mem::take(&mut pending_sync);
+                if did_sync
+                    && let Err(err) = Self::sync_watches(&fs_state_task, &groups, &tx_watcher)
+                {
+                    warn!("Failed to synchronize filesystem watches: {}", err);
+                }
 
+                let dirty = std::mem::take(&mut dirty_paths);
+                if !dirty.is_empty() {
+                    Self::dispatch_reload(&groups, false, &dirty, false);
+                } else if did_sync {
+                    // Check if any newly registered files changed between initial read and watch install.
+                    Self::dispatch_reload(&groups, true, &AHashSet::new(), true);
+                }
+            }
+        });
+
+        let tx_ret = tx.clone();
         *runtime_guard = Some(FileWatcherRuntime {
-            watcher,
-            watched_paths: watched_set,
-            watched_dirs: active_dirs,
+            tx,
+            fs_state,
             cancel: watcher_cancel,
             task,
         });
+        Some(tx_ret)
+    }
+
+    /// Synchronizes OS filesystem watches for all currently registered groups.
+    /// Lazily initializes `RecommendedWatcher` on first call.
+    fn sync_watches(
+        fs_state_lock: &Mutex<Option<FsWatcherState>>,
+        groups: &Mutex<Vec<WatchGroup>>,
+        tx: &mpsc::UnboundedSender<WatchSignal>,
+    ) -> Result<(), TunnelError> {
+        let mut all_paths = AHashSet::new();
+        let mut all_dirs = AHashSet::new();
+        {
+            let guard = groups.lock();
+            for group in guard.iter() {
+                for can in &group.paths {
+                    all_paths.insert(can.clone());
+                    let dir = can
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| can.clone());
+                    all_dirs.insert(dir);
+                }
+            }
+        }
+
+        if all_paths.is_empty() {
+            return Ok(());
+        }
+
+        let mut state_guard = fs_state_lock.lock();
+        if state_guard.is_none() {
+            let watched_paths = Arc::new(RwLock::new(AHashSet::<PathBuf>::new()));
+            let watched_paths_cb = Arc::clone(&watched_paths);
+            let tx_cb = tx.clone();
+
+            let watcher = RecommendedWatcher::new(
+                move |res: Result<Event, notify::Error>| match res {
+                    Ok(event) => {
+                        if !CertFileWatcher::is_change_event_kind(&event.kind) {
+                            return;
+                        }
+                        let mut matched = Vec::new();
+                        let watched_guard = watched_paths_cb.read();
+                        for ep in &event.paths {
+                            let can_ep = ep.canonicalize().unwrap_or_else(|_| ep.clone());
+                            for wp in watched_guard.iter() {
+                                if wp == ep
+                                    || wp == &can_ep
+                                    || (wp.file_name().is_some()
+                                        && wp.file_name() == ep.file_name())
+                                {
+                                    matched.push(wp.clone());
+                                }
+                            }
+                        }
+                        if !matched.is_empty() {
+                            debug!("Observed watched filesystem event: {:?}", event.kind);
+                            let _ = tx_cb.send(WatchSignal::Paths(matched));
+                        }
+                    }
+                    Err(err) => {
+                        warn!("Filesystem watcher encountered an error: {}", err);
+                    }
+                },
+                notify::Config::default(),
+            )
+            .map_err(|e| TunnelError::Tls(format!("Failed to initialize file watcher: {}", e)))?;
+
+            *state_guard = Some(FsWatcherState {
+                watcher,
+                watched_paths,
+                watched_dirs: AHashSet::new(),
+            });
+        }
+
+        if let Some(state) = state_guard.as_mut() {
+            {
+                let mut watched = state.watched_paths.write();
+                for p in all_paths {
+                    watched.insert(p);
+                }
+            }
+            for dir in all_dirs {
+                if !state.watched_dirs.contains(&dir) && dir.exists() {
+                    state
+                        .watcher
+                        .watch(&dir, RecursiveMode::NonRecursive)
+                        .map_err(|e| {
+                            TunnelError::Tls(format!("Failed to watch directory {:?}: {}", dir, e))
+                        })?;
+                    debug!("Watching directory for file changes: {:?}", dir);
+                    state.watched_dirs.insert(dir);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Synchronizes any pending OS watches immediately and triggers a full reload
+    /// of all registered file groups.
+    pub fn refresh_all(&self) -> Result<(), TunnelError> {
+        if let Some(tx) = self.ensure_started() {
+            let fs_state = {
+                let guard = self.runtime.lock();
+                guard.as_ref().map(|rt| Arc::clone(&rt.fs_state))
+            };
+            if let Some(fs_state) = fs_state {
+                Self::sync_watches(&fs_state, &self.groups, &tx)?;
+            }
+        }
+        Self::dispatch_reload(&self.groups, true, &AHashSet::new(), false);
         Ok(())
     }
 
@@ -270,12 +342,16 @@ impl FileWatcher {
         groups: &Mutex<Vec<WatchGroup>>,
         is_full: bool,
         dirty: &AHashSet<PathBuf>,
+        only_if_digest_changed: bool,
     ) {
         // Collect deduplicated paths to read without holding the mutex across disk I/O.
         let paths_to_read: AHashSet<PathBuf> = {
             let guard = groups.lock();
             let mut set = AHashSet::new();
             for g in guard.iter() {
+                if only_if_digest_changed && g.last_digests.is_none() {
+                    continue;
+                }
                 if is_full || g.paths.iter().any(|p| dirty.contains(p)) {
                     for p in &g.paths {
                         set.insert(p.clone());
@@ -289,11 +365,13 @@ impl FileWatcher {
             return;
         }
 
-        info!(
-            full_refresh = is_full,
-            file_count = paths_to_read.len(),
-            "Debounce window elapsed; reading updated files"
-        );
+        if !only_if_digest_changed {
+            info!(
+                full_refresh = is_full,
+                file_count = paths_to_read.len(),
+                "Reloading watched files"
+            );
+        }
 
         let mut file_cache: AHashMap<PathBuf, Result<Vec<u8>, String>> =
             AHashMap::with_capacity(paths_to_read.len());
@@ -307,10 +385,17 @@ impl FileWatcher {
             if !is_full && !g.paths.iter().any(|p| dirty.contains(p)) {
                 return true;
             }
+            if only_if_digest_changed && g.last_digests.is_none() {
+                return true;
+            }
             let mut group_bytes = Vec::with_capacity(g.paths.len());
+            let mut new_digests = Vec::with_capacity(g.paths.len());
             for p in &g.paths {
                 match file_cache.get(p) {
-                    Some(Ok(bytes)) => group_bytes.push(bytes.clone()),
+                    Some(Ok(bytes)) => {
+                        new_digests.push(Self::digest(bytes));
+                        group_bytes.push(bytes.clone());
+                    }
                     Some(Err(err)) => {
                         warn!("Failed to read watched file {:?}: {}; skipping reload", p, err);
                         return true;
@@ -318,6 +403,12 @@ impl FileWatcher {
                     None => return true,
                 }
             }
+            if only_if_digest_changed
+                && g.last_digests.as_ref().is_some_and(|prev| prev == &new_digests)
+            {
+                return true;
+            }
+            g.last_digests = Some(new_digests);
             (g.on_bytes)(&group_bytes)
         });
     }
@@ -325,11 +416,9 @@ impl FileWatcher {
     /// Stops the watcher and awaits its background debounce task.
     pub async fn shutdown(&self) {
         let rt = self.runtime.lock().take();
-        if let Some(mut rt) = rt {
+        if let Some(rt) = rt {
             rt.cancel.cancel();
-            if let Some(task) = rt.task.take() {
-                let _ = task.await;
-            }
+            let _ = rt.task.await;
         }
     }
 }

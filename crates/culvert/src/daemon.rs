@@ -29,11 +29,13 @@ impl Daemon {
 
         if let Err(e) = supervisor.run().await {
             error!("Tunnel supervisor terminated with error: {:?}", e);
+            crate::cert::CertManager::global().shutdown().await;
             watchdog.finish().await;
             return Err(Box::new(e));
         }
 
         info!("Culvert daemon stopped cleanly");
+        crate::cert::CertManager::global().shutdown().await;
         // Disarm the hard deadline and await the watchdog thread. Without this,
         // the watchdog would force-exit 10s after the first signal even on a
         // perfectly clean shutdown.
