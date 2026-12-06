@@ -26,6 +26,21 @@ pub enum CertEvent {
     ClientCaReloaded { ca_path: PathBuf },
     /// Client CA root store reload failed (previous root store retained).
     ClientCaReloadFailed { ca_path: PathBuf, error: String },
+    /// Client mTLS certificate and key pair reloaded successfully.
+    ClientCertReloaded {
+        cert_path: PathBuf,
+        key_path: PathBuf,
+    },
+    /// Client mTLS certificate reload failed (previous certificate retained).
+    ClientCertReloadFailed {
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        error: String,
+    },
+    /// Server CA root store (for client verification) reloaded successfully.
+    ServerCaReloaded { ca_path: PathBuf },
+    /// Server CA root store reload failed (previous root store retained).
+    ServerCaReloadFailed { ca_path: PathBuf, error: String },
 }
 
 /// Decoupled event bus for certificate lifecycle events.

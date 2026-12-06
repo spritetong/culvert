@@ -6,7 +6,7 @@
 //! All comments and docstrings must be in English.
 
 use ahash::{AHashMap, AHashSet};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +30,9 @@ struct WatchGroup {
 }
 
 struct FileWatcherRuntime {
-    _watcher: RecommendedWatcher,
+    watcher: RecommendedWatcher,
+    watched_paths: Arc<RwLock<AHashSet<PathBuf>>>,
+    watched_dirs: AHashSet<PathBuf>,
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
 }
@@ -81,14 +83,36 @@ impl FileWatcher {
     where
         F: FnMut(&[Vec<u8>]) -> bool + Send + 'static,
     {
-        let canonical_paths = paths
+        let canonical_paths: Vec<PathBuf> = paths
             .into_iter()
             .map(|p| Self::canonicalize_path(&p))
             .collect();
         self.groups.lock().push(WatchGroup {
-            paths: canonical_paths,
+            paths: canonical_paths.clone(),
             on_bytes: Box::new(on_bytes),
         });
+
+        // If already running (e.g., client connector created after start()),
+        // dynamically register any newly introduced paths and parent directories.
+        let mut runtime_guard = self.runtime.lock();
+        if let Some(rt) = runtime_guard.as_mut() {
+            let mut watched = rt.watched_paths.write();
+            for can in canonical_paths {
+                watched.insert(can.clone());
+                let dir = can
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| can.clone());
+                if !rt.watched_dirs.contains(&dir) && dir.exists() {
+                    if let Err(err) = rt.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                        warn!("Failed to watch directory {:?}: {}", dir, err);
+                    } else {
+                        debug!("Dynamically watching directory for file changes: {:?}", dir);
+                        rt.watched_dirs.insert(dir);
+                    }
+                }
+            }
+        }
     }
 
     /// Starts filesystem watching for all registered file groups and schedules
@@ -101,11 +125,10 @@ impl FileWatcher {
 
         let mut canonical_paths = AHashSet::new();
         let mut watch_dirs = AHashSet::new();
+        let has_initial_groups;
         {
             let groups = self.groups.lock();
-            if groups.is_empty() {
-                return Ok(());
-            }
+            has_initial_groups = !groups.is_empty();
             for group in groups.iter() {
                 for can in &group.paths {
                     canonical_paths.insert(can.clone());
@@ -118,7 +141,7 @@ impl FileWatcher {
             }
         }
 
-        let watched_set = Arc::new(canonical_paths);
+        let watched_set = Arc::new(RwLock::new(canonical_paths));
         let watched_set_clone = Arc::clone(&watched_set);
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
 
@@ -129,9 +152,10 @@ impl FileWatcher {
                         return;
                     }
                     let mut matched = Vec::new();
+                    let watched_guard = watched_set_clone.read();
                     for ep in &event.paths {
                         let can_ep = ep.canonicalize().unwrap_or_else(|_| ep.clone());
-                        for wp in watched_set_clone.iter() {
+                        for wp in watched_guard.iter() {
                             if wp == ep
                                 || wp == &can_ep
                                 || (wp.file_name().is_some() && wp.file_name() == ep.file_name())
@@ -153,14 +177,16 @@ impl FileWatcher {
         )
         .map_err(|e| TunnelError::Tls(format!("Failed to initialize file watcher: {}", e)))?;
 
-        for dir in &watch_dirs {
+        let mut active_dirs = AHashSet::new();
+        for dir in watch_dirs {
             if dir.exists() {
                 watcher
-                    .watch(dir, RecursiveMode::NonRecursive)
+                    .watch(&dir, RecursiveMode::NonRecursive)
                     .map_err(|e| {
                         TunnelError::Tls(format!("Failed to watch directory {:?}: {}", dir, e))
                     })?;
                 debug!("Watching directory for file changes: {:?}", dir);
+                active_dirs.insert(dir);
             }
         }
 
@@ -183,10 +209,13 @@ impl FileWatcher {
 
                 // Schedule a delayed full refresh right after start() to catch any changes
                 // that occurred between initial synchronous read and watcher startup.
-                let mut pending_full = true;
+                let mut pending_full = has_initial_groups;
                 let mut dirty_paths: AHashSet<PathBuf> = AHashSet::new();
-                debounce_sleep
-                    .set(|| tokio::time::sleep_until(tokio::time::Instant::now() + debounce_interval));
+                if has_initial_groups {
+                    debounce_sleep.set(|| {
+                        tokio::time::sleep_until(tokio::time::Instant::now() + debounce_interval)
+                    });
+                }
 
                 while poll_fn(|cx| {
                     loop {
@@ -228,7 +257,9 @@ impl FileWatcher {
         }
 
         *runtime_guard = Some(FileWatcherRuntime {
-            _watcher: watcher,
+            watcher,
+            watched_paths: watched_set,
+            watched_dirs: active_dirs,
             cancel: watcher_cancel,
             task,
         });

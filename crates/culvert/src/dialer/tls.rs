@@ -96,20 +96,9 @@ impl TlsConfigBuilder {
         }
     }
 
-    /// Builds a `rustls::ClientConfig` from the given configuration.
+    /// Builds a `rustls::ClientConfig` from the given configuration with dynamic
+    /// client certificate and custom CA hot-reloading support.
     pub fn build_client_config(config: &TlsConfig) -> Result<ClientConfig, TunnelError> {
-        let mut root_store = RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-
-        // Load custom CA certificate if configured
-        if let Some(ref ca_path) = config.ca_certificate {
-            let custom_roots = crate::cert::CertReader::read_root_store(ca_path)?;
-            for root in custom_roots.roots {
-                root_store.roots.push(root);
-            }
-        }
-
         let versions = Self::parse_protocol_versions(
             config.min_version.as_deref(),
             config.max_version.as_deref(),
@@ -121,18 +110,24 @@ impl TlsConfigBuilder {
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(NoVerifyVerifier))
+        } else if let Some(ref ca_path) = config.ca_certificate {
+            let verifier = crate::cert::CertManager::global().register_server_ca(ca_path.clone())?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
         } else {
+            let root_store = RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
             builder.with_root_certificates(root_store)
         };
 
-        // Configure client authentication (mTLS) if client certificate & key are provided
+        // Configure client authentication (mTLS) with hot-reloadable client certificate resolver
         let mut client_config = match (&config.client_certificate, &config.client_key) {
             (Some(cert_path), Some(key_path)) => {
-                let client_certs = crate::cert::CertReader::read_cert_chain(cert_path)?;
-                let key = crate::cert::CertReader::read_private_key(key_path)?;
-                builder
-                    .with_client_auth_cert(client_certs, key)
-                    .map_err(|e| TunnelError::Tls(format!("Failed to configure mTLS: {}", e)))?
+                let resolver = crate::cert::CertManager::global()
+                    .register_client_cert(cert_path.clone(), key_path.clone())?;
+                builder.with_client_cert_resolver(resolver)
             }
             (Some(_), None) => {
                 return Err(TunnelError::Tls(

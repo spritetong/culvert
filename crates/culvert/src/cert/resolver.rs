@@ -8,7 +8,9 @@
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::client::ResolvesClientCert;
+use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -108,6 +110,119 @@ impl ClientCertVerifier for DynamicClientCertVerifier {
     ) -> Result<ClientCertVerified, rustls::Error> {
         self.current()
             .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.current().supported_verify_schemes()
+    }
+}
+
+/// Dynamic client certificate resolver implementing `rustls::client::ResolvesClientCert`.
+/// Allows zero-downtime atomic updates of active client mTLS certificates during runtime.
+pub struct DynamicClientCertResolver {
+    current: RwLock<Arc<CertifiedKey>>,
+}
+
+impl DynamicClientCertResolver {
+    /// Creates a new dynamic client cert resolver with an initial `CertifiedKey`.
+    pub fn new(initial: Arc<CertifiedKey>) -> Self {
+        Self {
+            current: RwLock::new(initial),
+        }
+    }
+
+    /// Atomically updates the active client certificate key pair.
+    pub fn update(&self, new_key: Arc<CertifiedKey>) {
+        *self.current.write() = new_key;
+    }
+
+    /// Returns a clone of the currently active `CertifiedKey`.
+    pub fn current(&self) -> Arc<CertifiedKey> {
+        self.current.read().clone()
+    }
+}
+
+impl std::fmt::Debug for DynamicClientCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicClientCertResolver").finish()
+    }
+}
+
+impl ResolvesClientCert for DynamicClientCertResolver {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        let key = self.current();
+        key.key.choose_scheme(sigschemes).map(|_| key)
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// Dynamic server certificate verifier delegating to an inner `ServerCertVerifier`.
+/// Allows hot-reloading custom CA trust roots used by TLS clients without restarting tunnels.
+pub struct DynamicServerCertVerifier {
+    inner: RwLock<Arc<dyn ServerCertVerifier>>,
+}
+
+impl DynamicServerCertVerifier {
+    /// Creates a new dynamic server verifier with an initial verifier.
+    pub fn new(initial: Arc<dyn ServerCertVerifier>) -> Self {
+        Self {
+            inner: RwLock::new(initial),
+        }
+    }
+
+    /// Atomically updates the active server certificate verifier.
+    pub fn update(&self, new_verifier: Arc<dyn ServerCertVerifier>) {
+        *self.inner.write() = new_verifier;
+    }
+
+    /// Returns a clone of the currently active verifier.
+    pub fn current(&self) -> Arc<dyn ServerCertVerifier> {
+        self.inner.read().clone()
+    }
+}
+
+impl std::fmt::Debug for DynamicServerCertVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicServerCertVerifier").finish()
+    }
+}
+
+impl ServerCertVerifier for DynamicServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.current()
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
     fn verify_tls12_signature(

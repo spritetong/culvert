@@ -14,5 +14,8 @@ pub mod watcher;
 pub use events::{CertEvent, CertEventBus};
 pub use manager::CertManager;
 pub use reader::CertReader;
-pub use resolver::{DynamicCertResolver, DynamicClientCertVerifier};
+pub use resolver::{
+    DynamicCertResolver, DynamicClientCertResolver, DynamicClientCertVerifier,
+    DynamicServerCertVerifier,
+};
 pub use watcher::{CertFileWatcher, DEFAULT_DEBOUNCE_INTERVAL, FileWatcher};
