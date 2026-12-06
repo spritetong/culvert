@@ -5,8 +5,9 @@
 //! File system watcher with asynchronous debouncing for certificate hot-reloading.
 //! All comments and docstrings must be in English.
 
-use ahash::AHashSet;
-use std::path::PathBuf;
+use ahash::{AHashMap, AHashSet};
+use parking_lot::Mutex;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +21,295 @@ use crate::core::error::TunnelError;
 
 /// Default quiet window for coalescing rapid multi-file writes during certificate renewal.
 pub const DEFAULT_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(1000);
+
+type BytesCallback = Box<dyn FnMut(&[Vec<u8>]) -> bool + Send + 'static>;
+
+struct WatchGroup {
+    paths: Vec<PathBuf>,
+    on_bytes: BytesCallback,
+}
+
+struct FileWatcherRuntime {
+    _watcher: RecommendedWatcher,
+    cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+/// Deduplicated, format-agnostic file watcher that monitors registered file groups
+/// and delivers raw file bytes to callbacks after a debounce quiet window.
+pub struct FileWatcher {
+    debounce_interval: Duration,
+    groups: Arc<Mutex<Vec<WatchGroup>>>,
+    runtime: Mutex<Option<FileWatcherRuntime>>,
+}
+
+impl FileWatcher {
+    /// Creates an idle `FileWatcher` with the given debounce interval.
+    /// Registered groups are not watched on disk until `start` is called.
+    pub fn new(debounce_interval: Duration) -> Self {
+        Self {
+            debounce_interval,
+            groups: Arc::new(Mutex::new(Vec::new())),
+            runtime: Mutex::new(None),
+        }
+    }
+
+    /// Normalizes a path to an absolute, canonicalized `PathBuf` when possible.
+    pub fn canonicalize_path(path: &Path) -> PathBuf {
+        let abs_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cd| cd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        abs_path.canonicalize().unwrap_or(abs_path)
+    }
+
+    /// Reads the raw binary contents of a file from disk.
+    pub fn read_bytes(path: &Path) -> Result<Vec<u8>, TunnelError> {
+        std::fs::read(path).map_err(|e| {
+            TunnelError::Config(format!("Failed to read file {:?}: {}", path, e))
+        })
+    }
+
+    /// Registers a group of file paths to be watched together.
+    /// When any file in the group changes (or on the initial post-start refresh),
+    /// `on_bytes` is invoked with the latest raw bytes of all files in `paths` order.
+    /// Returning `false` from `on_bytes` unregisters the group.
+    pub fn register<F>(&self, paths: Vec<PathBuf>, on_bytes: F)
+    where
+        F: FnMut(&[Vec<u8>]) -> bool + Send + 'static,
+    {
+        let canonical_paths = paths
+            .into_iter()
+            .map(|p| Self::canonicalize_path(&p))
+            .collect();
+        self.groups.lock().push(WatchGroup {
+            paths: canonical_paths,
+            on_bytes: Box::new(on_bytes),
+        });
+    }
+
+    /// Starts filesystem watching for all registered file groups and schedules
+    /// a delayed full refresh after `debounce_interval`. Idempotent once started.
+    pub fn start(&self, cancel: CancellationToken) -> Result<(), TunnelError> {
+        let mut runtime_guard = self.runtime.lock();
+        if runtime_guard.is_some() {
+            return Ok(());
+        }
+
+        let mut canonical_paths = AHashSet::new();
+        let mut watch_dirs = AHashSet::new();
+        {
+            let groups = self.groups.lock();
+            if groups.is_empty() {
+                return Ok(());
+            }
+            for group in groups.iter() {
+                for can in &group.paths {
+                    canonical_paths.insert(can.clone());
+                    if let Some(parent) = can.parent() {
+                        watch_dirs.insert(parent.to_path_buf());
+                    } else {
+                        watch_dirs.insert(can.clone());
+                    }
+                }
+            }
+        }
+
+        let watched_set = Arc::new(canonical_paths);
+        let watched_set_clone = Arc::clone(&watched_set);
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
+
+        let mut watcher = RecommendedWatcher::new(
+            move |res: Result<Event, notify::Error>| match res {
+                Ok(event) => {
+                    if !CertFileWatcher::is_change_event_kind(&event.kind) {
+                        return;
+                    }
+                    let mut matched = Vec::new();
+                    for ep in &event.paths {
+                        let can_ep = ep.canonicalize().unwrap_or_else(|_| ep.clone());
+                        for wp in watched_set_clone.iter() {
+                            if wp == ep
+                                || wp == &can_ep
+                                || (wp.file_name().is_some() && wp.file_name() == ep.file_name())
+                            {
+                                matched.push(wp.clone());
+                            }
+                        }
+                    }
+                    if !matched.is_empty() {
+                        debug!("Observed watched filesystem event: {:?}", event.kind);
+                        let _ = tx.send(matched);
+                    }
+                }
+                Err(err) => {
+                    warn!("Filesystem watcher encountered an error: {}", err);
+                }
+            },
+            notify::Config::default(),
+        )
+        .map_err(|e| TunnelError::Tls(format!("Failed to initialize file watcher: {}", e)))?;
+
+        for dir in &watch_dirs {
+            if dir.exists() {
+                watcher
+                    .watch(dir, RecursiveMode::NonRecursive)
+                    .map_err(|e| {
+                        TunnelError::Tls(format!("Failed to watch directory {:?}: {}", dir, e))
+                    })?;
+                debug!("Watching directory for file changes: {:?}", dir);
+            }
+        }
+
+        let watcher_cancel = cancel.child_token();
+        let debounce_interval = self.debounce_interval;
+        let groups = Arc::clone(&self.groups);
+        let mut task = None;
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let cancel_task = watcher_cancel.clone();
+            task = Some(handle.spawn(async move {
+                use futures_util::FutureExt;
+                use reusable_future::{Poll, ReusableFutureRef, poll_fn};
+
+                let cancelled = cancel_task.cancelled_owned();
+                tokio::pin!(cancelled);
+                let mut debounce_sleep: ReusableFutureRef<'static, ()> =
+                    ReusableFutureRef::default();
+                let mut rx_open = true;
+
+                // Schedule a delayed full refresh right after start() to catch any changes
+                // that occurred between initial synchronous read and watcher startup.
+                let mut pending_full = true;
+                let mut dirty_paths: AHashSet<PathBuf> = AHashSet::new();
+                debounce_sleep
+                    .set(|| tokio::time::sleep_until(tokio::time::Instant::now() + debounce_interval));
+
+                while poll_fn(|cx| {
+                    loop {
+                        if cancelled.as_mut().poll(cx).is_ready() {
+                            debug!("FileWatcher task received cancellation; exiting");
+                            return Poll::Ready(false);
+                        }
+                        if rx_open {
+                            match rx.poll_recv(cx) {
+                                Poll::Ready(Some(paths)) => {
+                                    dirty_paths.extend(paths);
+                                    let new_deadline =
+                                        tokio::time::Instant::now() + debounce_interval;
+                                    debounce_sleep
+                                        .set(|| tokio::time::sleep_until(new_deadline));
+                                    debug!(
+                                        "File change event received; debounce timer reset to {:?}",
+                                        debounce_interval
+                                    );
+                                    continue;
+                                }
+                                Poll::Ready(None) => rx_open = false,
+                                Poll::Pending => {}
+                            }
+                        }
+                        if debounce_sleep.poll_unpin(cx).is_ready() {
+                            return Poll::Ready(true);
+                        }
+                        return Poll::Pending;
+                    }
+                })
+                .await
+                {
+                    let is_full = std::mem::take(&mut pending_full);
+                    let dirty = std::mem::take(&mut dirty_paths);
+                    Self::dispatch_reload(&groups, is_full, &dirty);
+                }
+            }));
+        }
+
+        *runtime_guard = Some(FileWatcherRuntime {
+            _watcher: watcher,
+            cancel: watcher_cancel,
+            task,
+        });
+        Ok(())
+    }
+
+    fn dispatch_reload(
+        groups: &Mutex<Vec<WatchGroup>>,
+        is_full: bool,
+        dirty: &AHashSet<PathBuf>,
+    ) {
+        // Collect deduplicated paths to read without holding the mutex across disk I/O.
+        let paths_to_read: AHashSet<PathBuf> = {
+            let guard = groups.lock();
+            let mut set = AHashSet::new();
+            for g in guard.iter() {
+                if is_full || g.paths.iter().any(|p| dirty.contains(p)) {
+                    for p in &g.paths {
+                        set.insert(p.clone());
+                    }
+                }
+            }
+            set
+        };
+
+        if paths_to_read.is_empty() {
+            return;
+        }
+
+        info!(
+            full_refresh = is_full,
+            file_count = paths_to_read.len(),
+            "Debounce window elapsed; reading updated files"
+        );
+
+        let mut file_cache: AHashMap<PathBuf, Result<Vec<u8>, String>> =
+            AHashMap::with_capacity(paths_to_read.len());
+        for p in paths_to_read {
+            let res = std::fs::read(&p).map_err(|e| e.to_string());
+            file_cache.insert(p, res);
+        }
+
+        let mut guard = groups.lock();
+        guard.retain_mut(|g| {
+            if !is_full && !g.paths.iter().any(|p| dirty.contains(p)) {
+                return true;
+            }
+            let mut group_bytes = Vec::with_capacity(g.paths.len());
+            for p in &g.paths {
+                match file_cache.get(p) {
+                    Some(Ok(bytes)) => group_bytes.push(bytes.clone()),
+                    Some(Err(err)) => {
+                        warn!("Failed to read watched file {:?}: {}; skipping reload", p, err);
+                        return true;
+                    }
+                    None => return true,
+                }
+            }
+            (g.on_bytes)(&group_bytes)
+        });
+    }
+
+    /// Stops the watcher and awaits its background debounce task.
+    pub async fn shutdown(&self) {
+        let rt = self.runtime.lock().take();
+        if let Some(mut rt) = rt {
+            rt.cancel.cancel();
+            if let Some(task) = rt.task.take() {
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+impl Drop for FileWatcher {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.get_mut() {
+            rt.cancel.cancel();
+        }
+    }
+}
 
 /// Filesystem watcher that monitors certificate and key files, aggregating events
 /// through a debounce quiet window to avoid partial-write race conditions.

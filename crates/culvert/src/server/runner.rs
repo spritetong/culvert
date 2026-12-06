@@ -118,6 +118,27 @@ impl ServerRunner {
             .udp_idle_timeout
             .unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
 
+        let server_tls = self.config.effective_tls(self.global_tls.as_ref());
+        let mut listeners = crate::common::WorkerGroup::new(cancel_token.clone(), true);
+
+        let mut prepared = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let listener_cancel = listeners.child_token();
+            let listener = self.transport_registry.create_listener(
+                &spec.scheme,
+                &spec.bind_addr,
+                self.config.token.as_deref(),
+                spec.path.as_deref(),
+                server_tls.as_ref(),
+                &self.quic_config,
+                listener_cancel.clone(),
+            )?;
+            prepared.push((spec, listener, listener_cancel));
+        }
+
+        // Start certificate file watching only after all listeners have read their certificates.
+        crate::cert::CertManager::global().start(cancel_token)?;
+
         let forward_workflow = ServerForwardWorkflow::new(
             self.config.default_target.clone(),
             heartbeat_interval,
@@ -129,24 +150,14 @@ impl ServerRunner {
         let (forward_coord, forward_coord_join) =
             Coordinator::start(forward_workflow, self.drain_timeout, forward_force_token);
 
-        let server_tls = self.config.effective_tls(self.global_tls.as_ref());
-        let mut listeners = crate::common::WorkerGroup::new(cancel_token, true);
-
-        for spec in specs {
-            let registry = Arc::clone(&self.transport_registry);
-            let hub = Arc::clone(&self.hub);
+        for (spec, listener, listener_cancel) in prepared {
             let forward_coord = forward_coord.clone();
-            let token_opt = self.config.token.clone();
-            let tls_cfg = server_tls.clone();
-            let quic_cfg = self.quic_config.clone();
+            let hub = Arc::clone(&self.hub);
 
-            listeners.spawn(|listener_cancel| async move {
+            listeners.spawn(move |_| async move {
                 Self::run_listener(
                     spec,
-                    registry,
-                    token_opt,
-                    tls_cfg,
-                    quic_cfg,
+                    listener,
                     idle_timeout,
                     heartbeat_interval,
                     udp_idle_timeout,
@@ -167,10 +178,7 @@ impl ServerRunner {
     #[allow(clippy::too_many_arguments)]
     async fn run_listener(
         spec: ServerListenSpec,
-        registry: Arc<TransportRegistry>,
-        token_opt: Option<String>,
-        server_tls: Option<TlsConfig>,
-        quic_config: QuicConfig,
+        mut listener: Box<dyn crate::transport::TransportListener>,
         idle_timeout: Duration,
         heartbeat_interval: Duration,
         udp_idle_timeout: Duration,
@@ -178,15 +186,6 @@ impl ServerRunner {
         hub: Arc<ReverseSessionHub>,
         cancel_token: CancellationToken,
     ) -> Result<(), TunnelError> {
-        let mut listener = registry.create_listener(
-            &spec.scheme,
-            &spec.bind_addr,
-            token_opt.as_deref(),
-            spec.path.as_deref(),
-            server_tls.as_ref(),
-            &quic_config,
-            cancel_token.clone(),
-        )?;
 
         if let Some(mode) = spec.chmod
             && let Err(err) = crate::platform::PlatformUdsListener::set_permissions(

@@ -5,8 +5,8 @@
 //! Central certificate manager coordinating file reading, watchers, and dynamic resolvers.
 //! All comments and docstrings must be in English.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustls::server::WebPkiClientVerifier;
@@ -20,44 +20,70 @@ use crate::core::error::TunnelError;
 use super::events::{CertEvent, CertEventBus};
 use super::reader::CertReader;
 use super::resolver::{DynamicCertResolver, DynamicClientCertVerifier};
-use super::watcher::{CertFileWatcher, DEFAULT_DEBOUNCE_INTERVAL};
+use super::watcher::{DEFAULT_DEBOUNCE_INTERVAL, FileWatcher};
 
-/// Coordinates TLS certificate lifecycle, unified reading, file watching, and dynamic reloading.
+static GLOBAL_CERT_MANAGER: OnceLock<CertManager> = OnceLock::new();
+
+struct CertManagerInner {
+    event_bus: CertEventBus,
+    watcher: FileWatcher,
+}
+
+/// Coordinates TLS certificate lifecycle, unified parsing, file watching, and dynamic reloading.
 #[derive(Clone)]
 pub struct CertManager {
-    event_bus: CertEventBus,
-    debounce_interval: Duration,
+    inner: Arc<CertManagerInner>,
 }
 
 impl CertManager {
-    /// Creates a new `CertManager` with default debounce settings.
+    /// Returns the process-wide singleton `CertManager` instance.
+    pub fn global() -> &'static Self {
+        GLOBAL_CERT_MANAGER.get_or_init(|| Self::create_isolated(DEFAULT_DEBOUNCE_INTERVAL))
+    }
+
+    /// Returns a handle to the singleton `CertManager`.
     pub fn new() -> Self {
+        Self::global().clone()
+    }
+
+    /// Creates an isolated `CertManager` instance with a custom debounce duration.
+    /// Useful for isolated unit tests without sharing global singleton state.
+    pub fn with_debounce_interval(debounce_interval: Duration) -> Self {
+        Self::create_isolated(debounce_interval)
+    }
+
+    fn create_isolated(debounce_interval: Duration) -> Self {
         Self {
-            event_bus: CertEventBus::default(),
-            debounce_interval: DEFAULT_DEBOUNCE_INTERVAL,
+            inner: Arc::new(CertManagerInner {
+                event_bus: CertEventBus::default(),
+                watcher: FileWatcher::new(debounce_interval),
+            }),
         }
     }
 
-    /// Creates a new `CertManager` with a custom debounce duration.
-    pub fn with_debounce_interval(debounce_interval: Duration) -> Self {
-        Self {
-            event_bus: CertEventBus::default(),
-            debounce_interval,
-        }
+    /// Starts filesystem watching for all registered certificate and CA files,
+    /// and schedules a delayed full refresh. Idempotent once started.
+    pub fn start(&self, cancel: CancellationToken) -> Result<(), TunnelError> {
+        self.inner.watcher.start(cancel)
+    }
+
+    /// Stops the underlying file watcher and awaits its background task.
+    pub async fn shutdown(&self) {
+        self.inner.watcher.shutdown().await;
     }
 
     /// Returns a reference to the event bus.
     pub fn event_bus(&self) -> &CertEventBus {
-        &self.event_bus
+        &self.inner.event_bus
     }
 
     /// Subscribes to certificate lifecycle events.
     pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<CertEvent> {
-        self.event_bus.subscribe()
+        self.inner.event_bus.subscribe()
     }
 
     /// Resolves or registers server certificate credentials into a `DynamicCertResolver`.
-    /// - When paths are provided: loads and validates from disk, spawns a debounced file watcher.
+    /// - When paths are provided: loads and validates from disk, registers for watching upon `start`.
     /// - When paths are omitted: generates an ephemeral self-signed certificate (zero-config fallback).
     pub fn resolve_server_cert(
         &self,
@@ -82,129 +108,120 @@ impl CertManager {
     }
 
     /// Registers a server certificate and private key pair, validating initial credentials
-    /// and starting a debounced background watcher that updates the resolver upon file changes.
+    /// immediately and deferring filesystem watching until `CertManager::start` is called.
     pub fn register_server_cert(
         &self,
         cert_path: PathBuf,
         key_path: PathBuf,
-        cancel: CancellationToken,
+        _cancel: CancellationToken,
     ) -> Result<Arc<DynamicCertResolver>, TunnelError> {
-        // Initial load and validation
-        let initial_key = CertReader::read_server_credentials(&cert_path, &key_path)?;
+        // Initial synchronous read and parse
+        let cert_bytes = FileWatcher::read_bytes(&cert_path)?;
+        let key_bytes = FileWatcher::read_bytes(&key_path)?;
+        let initial_key = CertReader::parse_server_credentials(&cert_bytes, &key_bytes)?;
         let resolver = Arc::new(DynamicCertResolver::new(initial_key));
 
-        let resolver_clone = Arc::clone(&resolver);
-        let event_bus = self.event_bus.clone();
+        let resolver_weak = Arc::downgrade(&resolver);
+        let event_bus = self.inner.event_bus.clone();
         let cp = cert_path.clone();
         let kp = key_path.clone();
 
-        // Spawn watcher
-        let watcher = CertFileWatcher::spawn(
-            vec![cert_path.clone(), key_path.clone()],
-            self.debounce_interval,
-            move || {
-                let resolver = Arc::clone(&resolver_clone);
-                let bus = event_bus.clone();
-                let c_path = cp.clone();
-                let k_path = kp.clone();
-
-                async move {
-                    match CertReader::read_server_credentials(&c_path, &k_path) {
-                        Ok(new_key) => {
-                            resolver.update(new_key);
-                            bus.emit(CertEvent::ServerCertReloaded {
-                                cert_path: c_path.clone(),
-                                key_path: k_path.clone(),
-                            });
-                            info!(
-                                "Successfully reloaded server TLS certificates from {:?} and {:?}",
-                                c_path, k_path
-                            );
-                        }
-                        Err(err) => {
-                            let err_msg = err.to_string();
-                            bus.emit(CertEvent::ServerCertReloadFailed {
-                                cert_path: c_path.clone(),
-                                key_path: k_path.clone(),
-                                error: err_msg.clone(),
-                            });
-                            warn!(
-                                "Failed to reload server TLS certificates from {:?} / {:?}: {}; retaining currently active certificate",
-                                c_path, k_path, err_msg
-                            );
-                        }
-                    }
+        self.inner.watcher.register(vec![cert_path, key_path], move |files| {
+            let Some(resolver) = resolver_weak.upgrade() else {
+                return false;
+            };
+            let [c_bytes, k_bytes] = files else {
+                return true;
+            };
+            match CertReader::parse_server_credentials(c_bytes, k_bytes) {
+                Ok(new_key) => {
+                    resolver.update(new_key);
+                    event_bus.emit(CertEvent::ServerCertReloaded {
+                        cert_path: cp.clone(),
+                        key_path: kp.clone(),
+                    });
+                    info!(
+                        "Successfully reloaded server TLS certificates from {:?} and {:?}",
+                        cp, kp
+                    );
                 }
-            },
-            cancel,
-        )?;
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    event_bus.emit(CertEvent::ServerCertReloadFailed {
+                        cert_path: cp.clone(),
+                        key_path: kp.clone(),
+                        error: err_msg.clone(),
+                    });
+                    warn!(
+                        "Failed to reload server TLS certificates from {:?} / {:?}: {}; retaining currently active certificate",
+                        cp, kp, err_msg
+                    );
+                }
+            }
+            true
+        });
 
-        resolver.set_watcher(watcher);
         Ok(resolver)
     }
 
     /// Registers a client CA certificate for mTLS server authentication, validating initial
-    /// roots and starting a debounced background watcher that updates the verifier upon file changes.
+    /// roots immediately and deferring filesystem watching until `CertManager::start` is called.
     pub fn register_client_ca(
         &self,
         ca_path: PathBuf,
         client_auth_mode: ClientAuthMode,
-        cancel: CancellationToken,
+        _cancel: CancellationToken,
     ) -> Result<Arc<DynamicClientCertVerifier>, TunnelError> {
-        let initial_verifier = Self::build_client_verifier(&ca_path, client_auth_mode)?;
+        let ca_bytes = FileWatcher::read_bytes(&ca_path)?;
+        let initial_verifier = Self::build_client_verifier_from_bytes(&ca_bytes, client_auth_mode)?;
         let verifier = Arc::new(DynamicClientCertVerifier::new(initial_verifier));
 
-        let verifier_clone = Arc::clone(&verifier);
-        let event_bus = self.event_bus.clone();
+        let verifier_weak = Arc::downgrade(&verifier);
+        let event_bus = self.inner.event_bus.clone();
         let p = ca_path.clone();
 
-        let watcher = CertFileWatcher::spawn(
-            vec![ca_path.clone()],
-            self.debounce_interval,
-            move || {
-                let verifier = Arc::clone(&verifier_clone);
-                let bus = event_bus.clone();
-                let path = p.clone();
-
-                async move {
-                    match Self::build_client_verifier(&path, client_auth_mode) {
-                        Ok(new_verifier) => {
-                            verifier.update(new_verifier);
-                            bus.emit(CertEvent::ClientCaReloaded {
-                                ca_path: path.clone(),
-                            });
-                            info!(
-                                "Successfully reloaded client CA certificate from {:?}",
-                                path
-                            );
-                        }
-                        Err(err) => {
-                            let err_msg = err.to_string();
-                            bus.emit(CertEvent::ClientCaReloadFailed {
-                                ca_path: path.clone(),
-                                error: err_msg.clone(),
-                            });
-                            warn!(
-                                "Failed to reload client CA certificate from {:?}: {}; retaining currently active CA trust store",
-                                path, err_msg
-                            );
-                        }
-                    }
+        self.inner.watcher.register(vec![ca_path], move |files| {
+            let Some(verifier) = verifier_weak.upgrade() else {
+                return false;
+            };
+            let [bytes] = files else {
+                return true;
+            };
+            match Self::build_client_verifier_from_bytes(bytes, client_auth_mode) {
+                Ok(new_verifier) => {
+                    verifier.update(new_verifier);
+                    event_bus.emit(CertEvent::ClientCaReloaded {
+                        ca_path: p.clone(),
+                    });
+                    info!(
+                        "Successfully reloaded client CA certificate from {:?}",
+                        p
+                    );
                 }
-            },
-            cancel,
-        )?;
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    event_bus.emit(CertEvent::ClientCaReloadFailed {
+                        ca_path: p.clone(),
+                        error: err_msg.clone(),
+                    });
+                    warn!(
+                        "Failed to reload client CA certificate from {:?}: {}; retaining currently active CA trust store",
+                        p, err_msg
+                    );
+                }
+            }
+            true
+        });
 
-        verifier.set_watcher(watcher);
         Ok(verifier)
     }
 
-    /// Helper to build a `WebPkiClientVerifier` from a CA certificate path.
-    fn build_client_verifier(
-        ca_path: &Path,
+    /// Helper to build a `WebPkiClientVerifier` from raw CA certificate bytes.
+    fn build_client_verifier_from_bytes(
+        ca_bytes: &[u8],
         auth_mode: ClientAuthMode,
     ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TunnelError> {
-        let roots = CertReader::read_root_store(ca_path)?;
+        let roots = CertReader::parse_root_store(ca_bytes)?;
         let builder = WebPkiClientVerifier::builder(Arc::new(roots));
         let verifier = match auth_mode {
             ClientAuthMode::None => {
@@ -289,6 +306,18 @@ mod tests {
         let resolver = manager
             .register_server_cert(cert_path.clone(), key_path.clone(), cancel.clone())
             .unwrap();
+        manager.start(cancel.clone()).unwrap();
+
+        // Wait for initial delayed full refresh triggered by start()
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(CertEvent::ServerCertReloaded { .. }) = rx.recv().await {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Expected initial full-refresh ServerCertReloaded after start()");
 
         let initial_der = resolver.current().cert[0].to_vec();
 
@@ -337,6 +366,7 @@ mod tests {
         let resolver = manager
             .register_server_cert(cert_path.clone(), key_path.clone(), cancel.clone())
             .unwrap();
+        manager.start(cancel.clone()).unwrap();
 
         let initial_der = resolver.current().cert[0].to_vec();
 
@@ -384,6 +414,18 @@ mod tests {
         let resolver = manager
             .register_server_cert(cert_path.clone(), key_path.clone(), cancel.clone())
             .unwrap();
+        manager.start(cancel.clone()).unwrap();
+
+        // Drain initial delayed full refresh
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(CertEvent::ServerCertReloaded { .. }) = rx.recv().await {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Expected initial full-refresh ServerCertReloaded after start()");
 
         let initial_der = resolver.current().cert[0].to_vec();
 
@@ -438,6 +480,18 @@ mod tests {
         let resolver = manager
             .register_server_cert(cert_path.clone(), key_path.clone(), cancel.clone())
             .unwrap();
+        manager.start(cancel.clone()).unwrap();
+
+        // Drain initial delayed full refresh
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(CertEvent::ServerCertReloaded { .. }) = rx.recv().await {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Expected initial full-refresh ServerCertReloaded after start()");
 
         let initial_der = resolver.current().cert[0].to_vec();
 
@@ -477,5 +531,13 @@ mod tests {
         );
 
         cancel.cancel();
+    }
+
+    #[test]
+    fn test_cert_manager_new_returns_singleton() {
+        let a = CertManager::new();
+        let b = CertManager::new();
+        assert!(Arc::ptr_eq(&a.inner, &b.inner));
+        assert!(Arc::ptr_eq(&a.inner, &CertManager::global().inner));
     }
 }

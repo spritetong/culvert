@@ -15,4 +15,4 @@ pub use events::{CertEvent, CertEventBus};
 pub use manager::CertManager;
 pub use reader::CertReader;
 pub use resolver::{DynamicCertResolver, DynamicClientCertVerifier};
-pub use watcher::{CertFileWatcher, DEFAULT_DEBOUNCE_INTERVAL};
+pub use watcher::{CertFileWatcher, DEFAULT_DEBOUNCE_INTERVAL, FileWatcher};

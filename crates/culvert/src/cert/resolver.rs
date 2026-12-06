@@ -7,20 +7,17 @@
 
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
-use super::watcher::CertFileWatcher;
-
 /// Dynamic certificate resolver implementing `rustls::server::ResolvesServerCert`.
 /// Allows zero-downtime atomic updates of active TLS certificates during runtime.
 pub struct DynamicCertResolver {
     current: RwLock<Arc<CertifiedKey>>,
-    watcher: Mutex<Option<CertFileWatcher>>,
 }
 
 impl DynamicCertResolver {
@@ -28,13 +25,7 @@ impl DynamicCertResolver {
     pub fn new(initial: Arc<CertifiedKey>) -> Self {
         Self {
             current: RwLock::new(initial),
-            watcher: Mutex::new(None),
         }
-    }
-
-    /// Attaches an active background file watcher to be retained for the lifetime of this resolver.
-    pub fn set_watcher(&self, watcher: CertFileWatcher) {
-        *self.watcher.lock() = Some(watcher);
     }
 
     /// Atomically updates the active certificate key pair.
@@ -64,7 +55,6 @@ impl ResolvesServerCert for DynamicCertResolver {
 /// Allows hot-reloading client CA trust roots without restarting listeners.
 pub struct DynamicClientCertVerifier {
     inner: RwLock<Arc<dyn ClientCertVerifier>>,
-    watcher: Mutex<Option<CertFileWatcher>>,
 }
 
 impl DynamicClientCertVerifier {
@@ -72,13 +62,7 @@ impl DynamicClientCertVerifier {
     pub fn new(initial: Arc<dyn ClientCertVerifier>) -> Self {
         Self {
             inner: RwLock::new(initial),
-            watcher: Mutex::new(None),
         }
-    }
-
-    /// Attaches an active background file watcher to be retained for the lifetime of this verifier.
-    pub fn set_watcher(&self, watcher: CertFileWatcher) {
-        *self.watcher.lock() = Some(watcher);
     }
 
     /// Atomically updates the active client certificate verifier.

@@ -173,6 +173,11 @@ impl WorkerGroup {
         }
     }
 
+    /// Returns a child cancellation token tied to this worker group.
+    pub fn child_token(&self) -> CancellationToken {
+        self.worker_cancel.child_token()
+    }
+
     /// Spawns one supervised worker receiving its own child cancellation token.
     pub fn spawn<F, Fut>(&mut self, factory: F)
     where

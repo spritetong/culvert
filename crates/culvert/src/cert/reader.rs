@@ -5,8 +5,7 @@
 //! Unified certificate and private key reader, PEM decoder, and validator.
 //! All comments and docstrings must be in English.
 
-use std::fs::File;
-use std::io::BufReader;
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,40 +15,59 @@ use rustls::sign::CertifiedKey;
 
 use crate::core::error::TunnelError;
 
-/// Centralized reader for TLS certificates, private keys, and CA trust stores.
+/// Centralized parser and reader for TLS certificates, private keys, and CA trust stores.
 pub struct CertReader;
 
 impl CertReader {
+    fn read_config_bytes(path: &Path, label: &str) -> Result<Vec<u8>, TunnelError> {
+        if !path.exists() {
+            return Err(TunnelError::Config(format!(
+                "{} file not found: {:?}",
+                label, path
+            )));
+        }
+        std::fs::read(path).map_err(|e| {
+            TunnelError::Config(format!(
+                "Failed to read {} file {:?}: {}",
+                label.to_lowercase(),
+                path,
+                e
+            ))
+        })
+    }
+
+    /// Parses an X.509 certificate chain from raw PEM bytes.
+    pub fn parse_cert_chain(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, TunnelError> {
+        let mut reader = Cursor::new(bytes);
+        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| TunnelError::Config(format!("Certificate contains invalid PEM: {}", e)))?;
+        if certs.is_empty() {
+            return Err(TunnelError::Config(
+                "Certificate contains no certificates".to_string(),
+            ));
+        }
+        Ok(certs)
+    }
+
     /// Reads and parses an X.509 certificate chain from a PEM file.
     pub fn read_cert_chain<P: AsRef<Path>>(
         path: P,
     ) -> Result<Vec<CertificateDer<'static>>, TunnelError> {
         let p = path.as_ref();
-        if !p.exists() {
-            return Err(TunnelError::Config(format!(
-                "Certificate file not found: {:?}",
-                p
-            )));
-        }
-        let file = File::open(p).map_err(|e| {
-            TunnelError::Config(format!("Failed to open certificate file {:?}: {}", p, e))
+        let bytes = Self::read_config_bytes(p, "Certificate")?;
+        Self::parse_cert_chain(&bytes).map_err(|e| {
+            TunnelError::Config(format!("Certificate file {:?}: {}", p, e))
+        })
+    }
+
+    /// Parses a private key from raw PEM bytes (PKCS#1, PKCS#8, or SEC1).
+    pub fn parse_private_key(bytes: &[u8]) -> Result<PrivateKeyDer<'static>, TunnelError> {
+        let mut reader = Cursor::new(bytes);
+        let key = rustls_pemfile::private_key(&mut reader).map_err(|e| {
+            TunnelError::Config(format!("Private key contains invalid private key: {}", e))
         })?;
-        let mut reader = BufReader::new(file);
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                TunnelError::Config(format!(
-                    "Certificate file {:?} contains invalid PEM: {}",
-                    p, e
-                ))
-            })?;
-        if certs.is_empty() {
-            return Err(TunnelError::Config(format!(
-                "Certificate file {:?} contains no certificates",
-                p
-            )));
-        }
-        Ok(certs)
+        key.ok_or_else(|| TunnelError::Config("Private key contains no private key".to_string()))
     }
 
     /// Reads and parses a private key from a PEM file (PKCS#1, PKCS#8, or SEC1).
@@ -57,25 +75,31 @@ impl CertReader {
         path: P,
     ) -> Result<PrivateKeyDer<'static>, TunnelError> {
         let p = path.as_ref();
-        if !p.exists() {
-            return Err(TunnelError::Config(format!(
-                "Private key file not found: {:?}",
-                p
-            )));
-        }
-        let file = File::open(p).map_err(|e| {
-            TunnelError::Config(format!("Failed to open private key file {:?}: {}", p, e))
-        })?;
-        let mut reader = BufReader::new(file);
-        let key = rustls_pemfile::private_key(&mut reader).map_err(|e| {
-            TunnelError::Config(format!(
-                "Private key file {:?} contains invalid private key: {}",
-                p, e
-            ))
-        })?;
-        key.ok_or_else(|| {
-            TunnelError::Config(format!("Private key file {:?} contains no private key", p))
+        let bytes = Self::read_config_bytes(p, "Private key")?;
+        Self::parse_private_key(&bytes).map_err(|e| {
+            TunnelError::Config(format!("Private key file {:?}: {}", p, e))
         })
+    }
+
+    /// Parses trusted CA certificates from raw PEM bytes into a `RootCertStore`.
+    pub fn parse_root_store(bytes: &[u8]) -> Result<RootCertStore, TunnelError> {
+        let mut reader = Cursor::new(bytes);
+        let mut root_store = RootCertStore::empty();
+        let mut count = 0;
+        for cert in rustls_pemfile::certs(&mut reader) {
+            let cert =
+                cert.map_err(|e| TunnelError::Tls(format!("Invalid CA cert: {}", e)))?;
+            root_store.add(cert).map_err(|e| {
+                TunnelError::Tls(format!("Failed to add CA cert to root store: {}", e))
+            })?;
+            count += 1;
+        }
+        if count == 0 {
+            return Err(TunnelError::Tls(
+                "No certificates found in CA bytes".to_string(),
+            ));
+        }
+        Ok(root_store)
     }
 
     /// Reads and parses trusted CA certificates from a PEM file into a `RootCertStore`.
@@ -87,27 +111,34 @@ impl CertReader {
                 p
             )));
         }
-        let file = File::open(p).map_err(|e| {
+        let bytes = std::fs::read(p).map_err(|e| {
             TunnelError::Tls(format!("Failed to open CA certificate {:?}: {}", p, e))
         })?;
-        let mut reader = BufReader::new(file);
-        let mut root_store = RootCertStore::empty();
-        let mut count = 0;
-        for cert in rustls_pemfile::certs(&mut reader) {
-            let cert =
-                cert.map_err(|e| TunnelError::Tls(format!("Invalid CA cert in {:?}: {}", p, e)))?;
-            root_store.add(cert).map_err(|e| {
-                TunnelError::Tls(format!("Failed to add CA cert to root store: {}", e))
-            })?;
-            count += 1;
-        }
-        if count == 0 {
+        Self::parse_root_store(&bytes)
+    }
+
+    /// Parses a server certificate chain and private key from raw PEM bytes, validates
+    /// that the private key matches the end-entity certificate, and constructs an `Arc<CertifiedKey>`.
+    pub fn parse_server_credentials(
+        cert_bytes: &[u8],
+        key_bytes: &[u8],
+    ) -> Result<Arc<CertifiedKey>, TunnelError> {
+        let certs = Self::parse_cert_chain(cert_bytes)?;
+        let key = Self::parse_private_key(key_bytes)?;
+
+        // Build signing key using ring crypto provider
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
+            TunnelError::Tls(format!("Unsupported private key format: {:?}", e))
+        })?;
+
+        let certified_key = CertifiedKey::new(certs, signing_key);
+        if let Err(e) = certified_key.keys_match() {
             return Err(TunnelError::Tls(format!(
-                "No certificates found in CA file {:?}",
-                p
+                "Certificate does not match private key: {:?}",
+                e
             )));
         }
-        Ok(root_store)
+        Ok(Arc::new(certified_key))
     }
 
     /// Reads a server certificate chain and private key, validates that the private key
@@ -119,25 +150,9 @@ impl CertReader {
         let cert_p = cert_path.as_ref();
         let key_p = key_path.as_ref();
 
-        let certs = Self::read_cert_chain(cert_p)?;
-        let key = Self::read_private_key(key_p)?;
-
-        // Build signing key using ring crypto provider
-        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
-            TunnelError::Tls(format!(
-                "Unsupported private key format in {:?}: {:?}",
-                key_p, e
-            ))
-        })?;
-
-        let certified_key = CertifiedKey::new(certs, signing_key);
-        if let Err(e) = certified_key.keys_match() {
-            return Err(TunnelError::Tls(format!(
-                "Certificate {:?} does not match private key {:?}: {:?}",
-                cert_p, key_p, e
-            )));
-        }
-        Ok(Arc::new(certified_key))
+        let cert_bytes = Self::read_config_bytes(cert_p, "Certificate")?;
+        let key_bytes = Self::read_config_bytes(key_p, "Private key")?;
+        Self::parse_server_credentials(&cert_bytes, &key_bytes)
     }
 }
 
