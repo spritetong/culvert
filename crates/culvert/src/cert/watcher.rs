@@ -82,9 +82,8 @@ impl FileWatcher {
 
     /// Reads the raw binary contents of a file from disk.
     pub fn read_bytes(path: &Path) -> Result<Vec<u8>, TunnelError> {
-        std::fs::read(path).map_err(|e| {
-            TunnelError::Config(format!("Failed to read file {:?}: {}", path, e))
-        })
+        std::fs::read(path)
+            .map_err(|e| TunnelError::Config(format!("Failed to read file {:?}: {}", path, e)))
     }
 
     /// Computes a fast non-cryptographic digest of raw file bytes for change detection.
@@ -397,14 +396,19 @@ impl FileWatcher {
                         group_bytes.push(bytes.clone());
                     }
                     Some(Err(err)) => {
-                        warn!("Failed to read watched file {:?}: {}; skipping reload", p, err);
+                        warn!(
+                            "Failed to read watched file {:?}: {}; skipping reload",
+                            p, err
+                        );
                         return true;
                     }
                     None => return true,
                 }
             }
             if only_if_digest_changed
-                && g.last_digests.as_ref().is_some_and(|prev| prev == &new_digests)
+                && g.last_digests
+                    .as_ref()
+                    .is_some_and(|prev| prev == &new_digests)
             {
                 return true;
             }

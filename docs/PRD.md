@@ -156,13 +156,15 @@ behavior is configurable, the configuration key is given.
   `server_names`, with `default` fallback and optional `strict_sni` mode). When
   server certificates, server-side client CAs (`client_ca_certificate`), client
   mTLS certificates (`client_certificate`, `client_key`), or client-side custom
-  server CAs (`ca_certificate`) are supplied as file paths, the watcher
-  monitors each deduplicated path for changes on disk (started after initial
-  synchronous loading, with a delayed post-start full refresh and dynamic
-  registration for on-demand client connectors). Updates are processed through
-  an asynchronous debouncing pipeline (default 1 s quiet window) and two-phase
-  in-memory validation (PEM syntax parsing, private key and certificate public
-  key pairing verification) before atomic swap. Invalid or incomplete files
+  server CAs (`ca_certificate`) are supplied as file paths, the watcher starts
+  internally on first registration and monitors each deduplicated path for
+  changes on disk. OS watches are installed after the debounce window or an
+  explicit `refresh_all()`; initial content digests catch rotations that occur
+  before installation, and dynamic registration covers on-demand client
+  connectors. Updates are processed through an asynchronous debouncing pipeline
+  (default 1 s quiet window) and two-phase in-memory validation (PEM syntax
+  parsing, private key and certificate public key pairing verification) before
+  atomic swap. Invalid or incomplete files
   never displace currently active credentials. Dynamic resolvers and verifiers
   integrate natively with Rustls (`ResolvesServerCert`, `ResolvesClientCert`,
   `ClientCertVerifier`, `ServerCertVerifier`), ensuring zero downtime without

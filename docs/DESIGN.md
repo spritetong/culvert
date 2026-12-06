@@ -431,14 +431,17 @@ The server caps `auth_len` at 1024 bytes and `meta_len` at 65536 bytes.
 - `cert::reader` (`CertReader`) provides pure byte-slice PEM parsing, validates
   key/certificate pairing, and extracts DNS SAN entries via `x509-parser`.
 - `cert::watcher` (`FileWatcher`) is format-agnostic: it deduplicates watched
-  file paths and parent directories, defers OS watching until `start()`,
-  schedules a delayed post-start full refresh, supports dynamic path additions
-  for on-demand client connectors, reads each modified file once into raw
-  bytes after debouncing, and fans out bytes to registered callbacks.
+  file paths and parent directories, starts internally on first `register()`,
+  defers OS watch installation until the debounce window or `refresh_all()`,
+  checks initial content digests for rotations before installation, supports
+  dynamic path additions for on-demand client connectors, reads each modified
+  file once into raw bytes after debouncing, and fans out bytes to registered
+  callbacks.
 - `cert::manager` (`CertManager`) is a process-wide singleton (`OnceLock`) that
   performs initial synchronous loading, registers `Weak` reload callbacks with
-  `FileWatcher`, validates incoming bytes, and atomically commits updated
-  `Arc<CertifiedKey>`, `ClientCertVerifier`, or `ServerCertVerifier` instances.
+  `FileWatcher`, exposes `refresh_all()` and an explicit async `shutdown()`,
+  validates incoming bytes, and atomically commits updated `Arc<CertifiedKey>`,
+  `ClientCertVerifier`, or `ServerCertVerifier` instances.
 - `cert::resolver` implements `DynamicCertResolver` (with SNI routing across
   exact, single-label wildcard, and default/strict modes),
   `DynamicClientCertVerifier`, `DynamicClientCertResolver`, and

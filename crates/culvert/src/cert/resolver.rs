@@ -340,8 +340,13 @@ impl ServerCertVerifier for DynamicServerCertVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        self.current()
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        self.current().verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
     }
 
     fn verify_tls12_signature(
@@ -467,7 +472,10 @@ mod tests {
         );
         // Wildcard single-label match
         assert_eq!(
-            table.resolve_name(Some("api.beta.example.com")).unwrap().cert,
+            table
+                .resolve_name(Some("api.beta.example.com"))
+                .unwrap()
+                .cert,
             key_b.cert
         );
         // Explicit server_names override

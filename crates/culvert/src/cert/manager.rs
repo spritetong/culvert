@@ -809,7 +809,11 @@ mod tests {
         // Explicit shutdown + subsequent registration must restart watcher cleanly
         manager.shutdown().await;
         let resolver2 = manager
-            .register_server_cert(cert_path.clone(), key_path.clone(), CancellationToken::new())
+            .register_server_cert(
+                cert_path.clone(),
+                key_path.clone(),
+                CancellationToken::new(),
+            )
             .unwrap();
         tokio::time::sleep(Duration::from_millis(250)).await;
 

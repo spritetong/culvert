@@ -183,7 +183,6 @@ impl ServerRunner {
         hub: Arc<ReverseSessionHub>,
         cancel_token: CancellationToken,
     ) -> Result<(), TunnelError> {
-
         if let Some(mode) = spec.chmod
             && let Err(err) = crate::platform::PlatformUdsListener::set_permissions(
                 &crate::io::addr::TargetAddr::normalize_uds_path(&spec.bind_addr),

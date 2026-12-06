@@ -56,9 +56,8 @@ impl CertReader {
     ) -> Result<Vec<CertificateDer<'static>>, TunnelError> {
         let p = path.as_ref();
         let bytes = Self::read_config_bytes(p, "Certificate")?;
-        Self::parse_cert_chain(&bytes).map_err(|e| {
-            TunnelError::Config(format!("Certificate file {:?}: {}", p, e))
-        })
+        Self::parse_cert_chain(&bytes)
+            .map_err(|e| TunnelError::Config(format!("Certificate file {:?}: {}", p, e)))
     }
 
     /// Parses a private key from raw PEM bytes (PKCS#1, PKCS#8, or SEC1).
@@ -76,9 +75,8 @@ impl CertReader {
     ) -> Result<PrivateKeyDer<'static>, TunnelError> {
         let p = path.as_ref();
         let bytes = Self::read_config_bytes(p, "Private key")?;
-        Self::parse_private_key(&bytes).map_err(|e| {
-            TunnelError::Config(format!("Private key file {:?}: {}", p, e))
-        })
+        Self::parse_private_key(&bytes)
+            .map_err(|e| TunnelError::Config(format!("Private key file {:?}: {}", p, e)))
     }
 
     /// Parses trusted CA certificates from raw PEM bytes into a `RootCertStore`.
@@ -87,8 +85,7 @@ impl CertReader {
         let mut root_store = RootCertStore::empty();
         let mut count = 0;
         for cert in rustls_pemfile::certs(&mut reader) {
-            let cert =
-                cert.map_err(|e| TunnelError::Tls(format!("Invalid CA cert: {}", e)))?;
+            let cert = cert.map_err(|e| TunnelError::Tls(format!("Invalid CA cert: {}", e)))?;
             root_store.add(cert).map_err(|e| {
                 TunnelError::Tls(format!("Failed to add CA cert to root store: {}", e))
             })?;
@@ -127,9 +124,8 @@ impl CertReader {
         let key = Self::parse_private_key(key_bytes)?;
 
         // Build signing key using ring crypto provider
-        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
-            TunnelError::Tls(format!("Unsupported private key format: {:?}", e))
-        })?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+            .map_err(|e| TunnelError::Tls(format!("Unsupported private key format: {:?}", e)))?;
 
         let certified_key = CertifiedKey::new(certs, signing_key);
         if let Err(e) = certified_key.keys_match() {

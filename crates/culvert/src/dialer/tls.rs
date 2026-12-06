@@ -111,7 +111,8 @@ impl TlsConfigBuilder {
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(NoVerifyVerifier))
         } else if let Some(ref ca_path) = config.ca_certificate {
-            let verifier = crate::cert::CertManager::global().register_server_ca(ca_path.clone())?;
+            let verifier =
+                crate::cert::CertManager::global().register_server_ca(ca_path.clone())?;
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
