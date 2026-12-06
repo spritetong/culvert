@@ -201,6 +201,56 @@ impl TlsConfigBuilder {
         crate::cert::CertReader::read_root_store(ca_path)
     }
 
+    /// Builds a `rustls::ServerConfig` from an optional `TlsConfig` with SNI multi-certificate
+    /// selection and hot-reloading support.
+    pub fn build_dynamic_server_config_from_tls(
+        cert_manager: &crate::cert::CertManager,
+        tls: Option<&TlsConfig>,
+        alpn: Option<Vec<Vec<u8>>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<rustls::ServerConfig, TunnelError> {
+        let min_version = tls.and_then(|t| t.min_version.as_deref());
+        let max_version = tls.and_then(|t| t.max_version.as_deref());
+        let versions = Self::parse_protocol_versions(min_version, max_version)?;
+
+        let certs = tls.and_then(|t| t.certificates.as_deref()).unwrap_or(&[]);
+        let strict_sni = tls.is_some_and(TlsConfig::is_strict_sni);
+        let resolver = cert_manager.resolve_server_certs(certs, strict_sni)?;
+
+        let effective_auth = tls
+            .map(TlsConfig::effective_client_auth)
+            .unwrap_or(ClientAuthMode::None);
+        let client_ca_path = tls.and_then(TlsConfig::effective_client_ca_certificate);
+
+        let builder = rustls::ServerConfig::builder_with_protocol_versions(versions);
+
+        let builder_with_client_auth = match effective_auth {
+            ClientAuthMode::None => builder.with_no_client_auth(),
+            ClientAuthMode::Required | ClientAuthMode::Optional => {
+                let ca_path = client_ca_path.ok_or_else(|| {
+                    TunnelError::Tls(
+                        "Client certificate authentication requires a client CA certificate"
+                            .to_string(),
+                    )
+                })?;
+                let client_verifier = cert_manager.register_client_ca(
+                    ca_path.to_path_buf(),
+                    effective_auth,
+                    cancel,
+                )?;
+                builder.with_client_cert_verifier(client_verifier)
+            }
+        };
+
+        let mut server_config = builder_with_client_auth.with_cert_resolver(resolver);
+
+        if let Some(alpn_protocols) = alpn {
+            server_config.alpn_protocols = alpn_protocols;
+        }
+
+        Ok(server_config)
+    }
+
     /// Builds a `rustls::ServerConfig` with dynamic certificate resolution and hot-reloading support.
     #[allow(clippy::too_many_arguments)]
     pub fn build_dynamic_server_config(

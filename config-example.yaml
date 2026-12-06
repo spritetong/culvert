@@ -62,9 +62,18 @@ server:
   # heartbeat_interval: "15s"       # Optional: transport heartbeat interval (default: 15s)
   # idle_timeout: "30s"             # Optional: reverse control & transport idle timeout (default: 30s)
   # udp_idle_timeout: "30s"         # Optional: server-side idle timeout for UDP NAT flows (default: 30s)
-  # TLS certificate & private key (Optional: wss/h3/quic auto-generate self-signed cert if omitted)
-  # certificate: "/path/to/server.crt"
-  # key: "/path/to/server.key"
+  # TLS settings (Optional: wss/h3/quic auto-generate self-signed cert if omitted)
+  # tls:
+  #   certificates:
+  #     - certificate: "/path/to/a.example.com.crt"
+  #       key: "/path/to/a.example.com.key"
+  #       # server_names: ["a.example.com", "*.a.example.com"]  # Optional: auto-extracted from SAN if omitted
+  #       # default: true                                       # Optional: fallback cert when SNI is omitted/unmatched
+  #     - certificate: "/path/to/b.example.com.crt"
+  #       key: "/path/to/b.example.com.key"
+  #   strict_sni: false
+  #   client_ca_certificate: "/path/to/client-ca.crt"
+  #   client_auth: "required"   # none | optional | required
 
 # Concurrent multi-tunnel definitions (single endpoint can carry multiple port mappings)
 tunnels:

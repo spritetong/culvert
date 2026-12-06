@@ -1259,10 +1259,16 @@ async fn test_h3_server_native_mandatory_mtls() {
         listen: vec![format!("h3://127.0.0.1:{}/tunnel", server_port)],
         token: Some(auth_token.to_string()),
         default_target: Some(format!("127.0.0.1:{}", echo_port)),
-        certificate: Some(server_cert_path.to_str().unwrap().to_string()),
-        key: Some(server_key_path.to_str().unwrap().to_string()),
-        client_ca_certificate: Some(ca_cert_path.to_str().unwrap().to_string()),
-        client_auth: Some(ClientAuthMode::Required),
+        tls: Some(TlsConfig {
+            certificates: Some(vec![culvert::config::model::ServerCertConfig {
+                certificate: server_cert_path,
+                key: server_key_path,
+                ..Default::default()
+            }]),
+            client_ca_certificate: Some(ca_cert_path.clone()),
+            client_auth: Some(ClientAuthMode::Required),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 

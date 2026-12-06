@@ -375,9 +375,9 @@ dialer:
 tls:
   server_name: "tunnel.example.com"  # Override SNI hostname
   insecure: false                    # Skip server certificate verification (testing only)
-  ca_certificate: "/path/to/ca.pem"  # Custom CA PEM for server verification
-  client_certificate: "/path/to/client.pem" # mTLS client certificate
-  client_key: "/path/to/client.key"         # mTLS client private key
+  ca_certificate: "/path/to/ca.pem"  # Custom CA PEM for server verification (auto hot-reloaded)
+  client_certificate: "/path/to/client.pem" # mTLS client certificate (auto hot-reloaded)
+  client_key: "/path/to/client.key"         # mTLS client private key (auto hot-reloaded)
   min_version: "1.3"                 # Minimum TLS version ("1.2" or "1.3")
   max_version: "1.3"                 # Maximum TLS version ("1.2" or "1.3")
 ```
@@ -397,8 +397,17 @@ server:
   heartbeat_interval: "15s"          # Server keepalive interval
   idle_timeout: "30s"                # Server idle timeout (> heartbeat_interval)
   udp_idle_timeout: "30s"            # Server-side idle timeout for UDP NAT flows (default: 30s)
-  # certificate: "/path/to/cert.pem" # TLS cert (auto-generates self-signed if omitted)
-  # key: "/path/to/key.pem"          # TLS private key
+  # tls:                             # Optional: auto-generates self-signed cert if omitted
+  #   certificates:                  # Multi-cert SNI selection + zero-downtime hot reload
+  #     - certificate: "/path/to/a.example.com.crt"
+  #       key: "/path/to/a.example.com.key"
+  #       # server_names: ["a.example.com", "*.a.example.com"] # Auto-extracted from SAN if omitted
+  #       # default: true                                      # Fallback cert when SNI is omitted/unmatched
+  #     - certificate: "/path/to/b.example.com.crt"
+  #       key: "/path/to/b.example.com.key"
+  #   strict_sni: false              # Reject unknown/missing SNI when true (default: false)
+  #   client_ca_certificate: "/path/to/client-ca.crt" # mTLS client CA (auto hot-reloaded)
+  #   client_auth: "required"        # none | optional | required
 ```
 
 ---

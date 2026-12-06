@@ -240,23 +240,7 @@ pub struct ServerConfig {
     /// Default target to forward to when client doesn't specify one.
     pub default_target: Option<String>,
 
-    /// TLS certificate file path for direct TLS/WSS/H3 termination (optional, fallback to self-signed).
-    #[serde(default)]
-    pub certificate: Option<String>,
-
-    /// TLS private key file path for direct TLS/WSS/H3 termination (optional, fallback to self-signed).
-    #[serde(default)]
-    pub key: Option<String>,
-
-    /// Client CA certificate file path for mandatory client verification (mTLS, optional).
-    #[serde(default)]
-    pub client_ca_certificate: Option<String>,
-
-    /// Client certificate verification mode for server termination (none, optional, required).
-    #[serde(default)]
-    pub client_auth: Option<ClientAuthMode>,
-
-    /// Advanced TLS options (version bounds, cert paths, ALPN) for server termination.
+    /// TLS configuration (certificates, SNI, mTLS, version bounds, ALPN) for server termination.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
 
@@ -283,10 +267,6 @@ impl ServerConfig {
             listen: listen.into_iter().map(Into::into).collect(),
             token,
             default_target,
-            certificate: None,
-            key: None,
-            client_ca_certificate: None,
-            client_auth: None,
             tls: None,
             heartbeat_interval: None,
             idle_timeout: None,
@@ -294,36 +274,13 @@ impl ServerConfig {
         }
     }
 
-    /// Returns the effective `TlsConfig` for server termination, merging explicit fields.
+    /// Returns the effective `TlsConfig` for server termination, merging global and server TLS.
     pub fn effective_tls(&self, global_tls: Option<&TlsConfig>) -> Option<TlsConfig> {
-        let merged = match (global_tls, self.tls.as_ref()) {
+        match (global_tls, self.tls.as_ref()) {
             (Some(g), Some(s)) => Some(g.merge(Some(s))),
             (Some(g), None) => Some(g.clone()),
             (None, Some(s)) => Some(s.clone()),
             (None, None) => None,
-        };
-
-        if self.certificate.is_some()
-            || self.key.is_some()
-            || self.client_ca_certificate.is_some()
-            || self.client_auth.is_some()
-        {
-            let mut cfg = merged.unwrap_or_default();
-            if let Some(ref c) = self.certificate {
-                cfg.certificate = Some(PathBuf::from(c));
-            }
-            if let Some(ref k) = self.key {
-                cfg.key = Some(PathBuf::from(k));
-            }
-            if let Some(ref ca) = self.client_ca_certificate {
-                cfg.client_ca_certificate = Some(PathBuf::from(ca));
-            }
-            if let Some(mode) = self.client_auth {
-                cfg.client_auth = Some(mode);
-            }
-            Some(cfg)
-        } else {
-            merged
         }
     }
 
@@ -628,6 +585,26 @@ impl<'de> Deserialize<'de> for ClientAuthMode {
     }
 }
 
+/// A server TLS certificate and private key entry with optional SNI matching rules.
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServerCertConfig {
+    /// Server certificate chain path (PEM).
+    pub certificate: PathBuf,
+
+    /// Server private key path (PEM).
+    pub key: PathBuf,
+
+    /// Optional explicit SNI hostnames (e.g. ["a.example.com", "*.a.example.com"]).
+    /// When omitted, DNS names are automatically extracted from the leaf certificate's SAN extension.
+    #[serde(default)]
+    pub server_names: Option<Vec<String>>,
+
+    /// Marks this certificate as the fallback when ClientHello omits SNI or no SNI matches.
+    #[serde(default)]
+    pub default: bool,
+}
+
 /// Advanced TLS connection and verification options.
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -651,13 +628,13 @@ pub struct TlsConfig {
     /// Client private key path for mTLS.
     pub client_key: Option<PathBuf>,
 
-    /// Server certificate path for TLS termination.
+    /// Server certificates for TLS termination with SNI selection.
     #[serde(default)]
-    pub certificate: Option<PathBuf>,
+    pub certificates: Option<Vec<ServerCertConfig>>,
 
-    /// Server private key path for TLS termination.
+    /// Reject TLS handshakes whose SNI does not match any configured certificate (default: false).
     #[serde(default)]
-    pub key: Option<PathBuf>,
+    pub strict_sni: Option<bool>,
 
     /// Custom CA certificate path for validating client certificates (mTLS on server).
     #[serde(default)]
@@ -678,6 +655,11 @@ impl TlsConfig {
     /// Determines whether certificate chain verification is skipped.
     pub fn is_insecure(&self) -> bool {
         self.insecure.unwrap_or(false)
+    }
+
+    /// Determines whether strict SNI matching is enforced on server termination.
+    pub fn is_strict_sni(&self) -> bool {
+        self.strict_sni.unwrap_or(false)
     }
 
     /// Resolves the effective client authentication requirement.
@@ -728,11 +710,11 @@ impl TlsConfig {
                 .clone()
                 .or_else(|| self.client_certificate.clone()),
             client_key: over.client_key.clone().or_else(|| self.client_key.clone()),
-            certificate: over
-                .certificate
+            certificates: over
+                .certificates
                 .clone()
-                .or_else(|| self.certificate.clone()),
-            key: over.key.clone().or_else(|| self.key.clone()),
+                .or_else(|| self.certificates.clone()),
+            strict_sni: over.strict_sni.or(self.strict_sni),
             client_ca_certificate: over
                 .client_ca_certificate
                 .clone()

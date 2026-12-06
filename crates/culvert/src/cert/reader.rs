@@ -154,6 +154,26 @@ impl CertReader {
         let key_bytes = Self::read_config_bytes(key_p, "Private key")?;
         Self::parse_server_credentials(&cert_bytes, &key_bytes)
     }
+
+    /// Extracts lowercase DNS names from the leaf certificate's SubjectAltName (SAN) extension.
+    pub fn extract_san_names(leaf: &CertificateDer<'_>) -> Vec<String> {
+        let Ok((_, cert)) = x509_parser::parse_x509_certificate(leaf.as_ref()) else {
+            return Vec::new();
+        };
+        let Ok(Some(san)) = cert.subject_alternative_name() else {
+            return Vec::new();
+        };
+        san.value
+            .general_names
+            .iter()
+            .filter_map(|gn| match gn {
+                x509_parser::extensions::GeneralName::DNSName(name) => {
+                    Some(name.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

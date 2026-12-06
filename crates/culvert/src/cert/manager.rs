@@ -16,7 +16,7 @@ use rustls::sign::CertifiedKey;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::config::model::ClientAuthMode;
+use crate::config::model::{ClientAuthMode, ServerCertConfig};
 use crate::core::error::TunnelError;
 
 use super::events::{CertEvent, CertEventBus};
@@ -112,6 +112,39 @@ impl CertManager {
         }
     }
 
+    /// Resolves multiple server certificates for SNI selection into a `DynamicCertResolver`.
+    /// When `certs` is empty, generates an ephemeral self-signed certificate.
+    pub fn resolve_server_certs(
+        &self,
+        certs: &[ServerCertConfig],
+        strict_sni: bool,
+    ) -> Result<Arc<DynamicCertResolver>, TunnelError> {
+        if certs.is_empty() {
+            let certified_key = Self::generate_self_signed()?;
+            return Ok(Arc::new(DynamicCertResolver::new(certified_key)));
+        }
+
+        let mut slots = Vec::with_capacity(certs.len());
+        for entry in certs {
+            let cert_bytes = FileWatcher::read_bytes(&entry.certificate)?;
+            let key_bytes = FileWatcher::read_bytes(&entry.key)?;
+            let initial_key = CertReader::parse_server_credentials(&cert_bytes, &key_bytes)?;
+            slots.push((initial_key, entry.server_names.clone(), entry.default));
+        }
+
+        let resolver = Arc::new(DynamicCertResolver::new_sni(slots, strict_sni));
+        for (slot_idx, entry) in certs.iter().enumerate() {
+            self.watch_server_cert_slot(
+                &resolver,
+                slot_idx,
+                entry.certificate.clone(),
+                entry.key.clone(),
+            );
+        }
+
+        Ok(resolver)
+    }
+
     /// Registers a server certificate and private key pair, validating initial credentials
     /// immediately and deferring filesystem watching until `CertManager::start` is called.
     pub fn register_server_cert(
@@ -120,13 +153,22 @@ impl CertManager {
         key_path: PathBuf,
         _cancel: CancellationToken,
     ) -> Result<Arc<DynamicCertResolver>, TunnelError> {
-        // Initial synchronous read and parse
         let cert_bytes = FileWatcher::read_bytes(&cert_path)?;
         let key_bytes = FileWatcher::read_bytes(&key_path)?;
         let initial_key = CertReader::parse_server_credentials(&cert_bytes, &key_bytes)?;
         let resolver = Arc::new(DynamicCertResolver::new(initial_key));
+        self.watch_server_cert_slot(&resolver, 0, cert_path, key_path);
+        Ok(resolver)
+    }
 
-        let resolver_weak = Arc::downgrade(&resolver);
+    fn watch_server_cert_slot(
+        &self,
+        resolver: &Arc<DynamicCertResolver>,
+        slot_idx: usize,
+        cert_path: PathBuf,
+        key_path: PathBuf,
+    ) {
+        let resolver_weak = Arc::downgrade(resolver);
         let event_bus = self.inner.event_bus.clone();
         let cp = cert_path.clone();
         let kp = key_path.clone();
@@ -140,7 +182,7 @@ impl CertManager {
             };
             match CertReader::parse_server_credentials(c_bytes, k_bytes) {
                 Ok(new_key) => {
-                    resolver.update(new_key);
+                    resolver.update_slot(slot_idx, new_key);
                     event_bus.emit(CertEvent::ServerCertReloaded {
                         cert_path: cp.clone(),
                         key_path: kp.clone(),
@@ -165,8 +207,6 @@ impl CertManager {
             }
             true
         });
-
-        Ok(resolver)
     }
 
     /// Registers a client CA certificate for mTLS server authentication, validating initial

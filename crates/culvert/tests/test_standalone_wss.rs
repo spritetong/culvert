@@ -69,8 +69,6 @@ async fn test_standalone_wss_server_self_signed_direct_termination() {
             listen: vec![format!("wss://127.0.0.1:{}/tunnel", server_wss_port)],
             token: Some("secret_wss_token".to_string()),
             default_target: None,
-            certificate: None, // No file provided: triggers self-signed fallback
-            key: None,
             tls: None,
             ..Default::default()
         }),

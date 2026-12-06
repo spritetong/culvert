@@ -63,6 +63,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
 ] }
 rustls-pemfile = "2"
 webpki-roots = "1.0"
+x509-parser = "0.18"
 
 # WebSocket (SIMD) & HTTP
 fastwebsockets = { version = "0.10", features = ["upgrade", "unstable-split"] }

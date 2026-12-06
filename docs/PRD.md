@@ -147,21 +147,27 @@ behavior is configurable, the configuration key is given.
 + **FR-1.7** `server.default_target` supplies the target for a forward stream
   that arrives without a target in its handshake and without an activation
   packet.
-+ **FR-1.8 Dynamic Certificate Management & Hot-Reloading**
++ **FR-1.8 Dynamic Certificate Management & Hot-Reloading & SNI**
   All reading, parsing, and lifecycle management of certificate and private key
-  files are unified through a dedicated certificate management module. When server
-  certificates (`certificate`, `key`) or client CA certificates (`client_ca_certificate`)
-  are supplied as file paths, the certificate manager automatically monitors them for
-  changes on disk. To prevent race conditions during certificate renewal (e.g. Caddy or
-  external scripts copying or writing key and cert files asynchronously), updates are
-  processed through an asynchronous debouncing pipeline (default 1 s quiet window). The
-  reloader executes two-phase in-memory validation (PEM syntax parsing, private key
-  and certificate public key pairing verification, and validity bounds) before committing
-  changes atomically. Invalid or incomplete files never displace the currently active
-  certificate. Dynamic certificate resolution integrates natively with Rustls
-  (`ResolvesServerCert`), ensuring zero downtime: active sessions are uninterrupted,
-  new handshakes immediately use updated certificates, and listeners require no restarts
-  or socket rebinds. A decoupled event bus broadcasts certificate reload outcomes.
+  files are unified through a singleton certificate manager (`CertManager`) and
+  a format-agnostic, deduplicated `FileWatcher`. Server TLS termination
+  (`server.tls.certificates`) supports multiple certificates selected via SNI
+  (auto-extracting DNS SANs from leaf certificates or using explicit
+  `server_names`, with `default` fallback and optional `strict_sni` mode). When
+  server certificates, server-side client CAs (`client_ca_certificate`), client
+  mTLS certificates (`client_certificate`, `client_key`), or client-side custom
+  server CAs (`ca_certificate`) are supplied as file paths, the watcher
+  monitors each deduplicated path for changes on disk (started after initial
+  synchronous loading, with a delayed post-start full refresh and dynamic
+  registration for on-demand client connectors). Updates are processed through
+  an asynchronous debouncing pipeline (default 1 s quiet window) and two-phase
+  in-memory validation (PEM syntax parsing, private key and certificate public
+  key pairing verification) before atomic swap. Invalid or incomplete files
+  never displace currently active credentials. Dynamic resolvers and verifiers
+  integrate natively with Rustls (`ResolvesServerCert`, `ResolvesClientCert`,
+  `ClientCertVerifier`, `ServerCertVerifier`), ensuring zero downtime without
+  restarting listeners or tunnels. A decoupled event bus broadcasts reload
+  outcomes.
 
 ### FR-2 Authentication
 
@@ -397,7 +403,8 @@ behavior is configurable, the configuration key is given.
   also configurable on `server` and per mapping). `bind_interface` relies on
   `SO_BINDTODEVICE` and is rejected on platforms without it.
 + **FR-8.3** TLS options: `server_name`, `insecure`, `alpn`, `ca_certificate`,
-  `client_certificate`, `client_key`, `certificate`, `key`, `client_ca_certificate`,
+  `client_certificate`, `client_key`, `certificates` (list of `{ certificate,
+  key, server_names?, default? }`), `strict_sni`, `client_ca_certificate`,
   `client_auth` (`none`, `optional`, `required`), `min_version`, `max_version`.
   Client mTLS requires certificate and key together; server mTLS requires a trusted
   client CA certificate (`client_ca_certificate`) to verify client certificates.

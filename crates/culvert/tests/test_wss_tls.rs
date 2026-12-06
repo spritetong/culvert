@@ -763,8 +763,11 @@ async fn test_wss_server_tls_version_enforcement() {
     let server_config = ServerConfig {
         listen: vec![format!("wss://127.0.0.1:{}/tunnel", server_port)],
         tls: Some(TlsConfig {
-            certificate: Some(pki.server_cert_path.clone()),
-            key: Some(pki.server_key_path.clone()),
+            certificates: Some(vec![culvert::config::model::ServerCertConfig {
+                certificate: pki.server_cert_path.clone(),
+                key: pki.server_key_path.clone(),
+                ..Default::default()
+            }]),
             min_version: Some("1.3".to_string()),
             ..Default::default()
         }),
@@ -866,8 +869,11 @@ async fn test_wss_server_inherits_global_tls_config() {
     };
 
     let global_tls = TlsConfig {
-        certificate: Some(pki.server_cert_path.clone()),
-        key: Some(pki.server_key_path.clone()),
+        certificates: Some(vec![culvert::config::model::ServerCertConfig {
+            certificate: pki.server_cert_path.clone(),
+            key: pki.server_key_path.clone(),
+            ..Default::default()
+        }]),
         min_version: Some("1.3".to_string()),
         ..Default::default()
     };
@@ -958,8 +964,14 @@ async fn test_server_listen_dual_stack_wss_port() {
     // Configure server using wss://:port/tunnel (dual-stack :port)
     let server_cfg = ServerConfig {
         listen: vec![format!("wss://:{}/tunnel", server_port)],
-        certificate: Some(pki.server_cert_path.to_str().unwrap().to_string()),
-        key: Some(pki.server_key_path.to_str().unwrap().to_string()),
+        tls: Some(TlsConfig {
+            certificates: Some(vec![culvert::config::model::ServerCertConfig {
+                certificate: pki.server_cert_path.clone(),
+                key: pki.server_key_path.clone(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }),
         token: Some("secret123".to_string()),
         default_target: Some("127.0.0.1:80".to_string()),
         ..Default::default()
@@ -1066,10 +1078,16 @@ async fn test_wss_server_native_mandatory_mtls() {
         listen: vec![format!("wss://127.0.0.1:{}/tunnel", server_port)],
         token: Some(auth_token.to_string()),
         default_target: None,
-        certificate: Some(pki.server_cert_path.to_str().unwrap().to_string()),
-        key: Some(pki.server_key_path.to_str().unwrap().to_string()),
-        client_ca_certificate: Some(pki.ca_cert_path.to_str().unwrap().to_string()),
-        client_auth: Some(ClientAuthMode::Required),
+        tls: Some(TlsConfig {
+            certificates: Some(vec![culvert::config::model::ServerCertConfig {
+                certificate: pki.server_cert_path.clone(),
+                key: pki.server_key_path.clone(),
+                ..Default::default()
+            }]),
+            client_ca_certificate: Some(pki.ca_cert_path.clone()),
+            client_auth: Some(ClientAuthMode::Required),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -1214,4 +1232,138 @@ async fn test_wss_server_native_mandatory_mtls() {
     // Clean up
     cancel_token.cancel();
     let _ = tokio::join!(echo_handle, server_handle, client_handle);
+}
+
+#[tokio::test]
+async fn test_wss_server_sni_multi_cert_selection() {
+    let cancel_token = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server_port = get_available_port();
+
+    // Generate two distinct self-signed certs for different domains
+    let ck_a = rcgen::generate_simple_self_signed(vec!["alpha.example.com".to_string()]).unwrap();
+    let cert_a_path = dir.path().join("alpha.crt");
+    let key_a_path = dir.path().join("alpha.key");
+    std::fs::write(&cert_a_path, ck_a.cert.pem()).unwrap();
+    std::fs::write(&key_a_path, ck_a.signing_key.serialize_pem()).unwrap();
+
+    let ck_b = rcgen::generate_simple_self_signed(vec!["*.beta.example.com".to_string()]).unwrap();
+    let cert_b_path = dir.path().join("beta.crt");
+    let key_b_path = dir.path().join("beta.key");
+    std::fs::write(&cert_b_path, ck_b.cert.pem()).unwrap();
+    std::fs::write(&key_b_path, ck_b.signing_key.serialize_pem()).unwrap();
+
+    let mut reg = TransportRegistry::new();
+    reg.register(WsTransportDriver);
+    let registry = Arc::new(reg);
+
+    let server_cfg = ServerConfig {
+        listen: vec![format!("wss://127.0.0.1:{}/tunnel", server_port)],
+        tls: Some(TlsConfig {
+            certificates: Some(vec![
+                culvert::config::model::ServerCertConfig {
+                    certificate: cert_a_path.clone(),
+                    key: key_a_path,
+                    ..Default::default()
+                },
+                culvert::config::model::ServerCertConfig {
+                    certificate: cert_b_path.clone(),
+                    key: key_b_path,
+                    ..Default::default()
+                },
+            ]),
+            strict_sni: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let runner = ServerRunner::new(
+        server_cfg,
+        Arc::clone(&registry),
+        Arc::new(ReverseSessionHub::new()),
+    );
+    let s_cancel = cancel_token.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = runner.run(s_cancel).await;
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let app_cfg = AppConfig::default();
+    let target = culvert::transport::TargetAddr::Domain("127.0.0.1".into(), 80);
+
+    // 1. Connect with SNI alpha.example.com trusting cert_a
+    let ep_a = EndpointConfig::Detailed {
+        url: format!("wss://127.0.0.1:{}/tunnel", server_port),
+        dns: None,
+        dialer: None,
+        tls: Some(TlsConfig {
+            server_name: Some("alpha.example.com".to_string()),
+            ca_certificate: Some(cert_a_path.clone()),
+            ..Default::default()
+        }),
+        http_headers: None,
+    };
+    let conn_a = registry
+        .create_connector(
+            &EndpointContext::build(&ep_a, &app_cfg).unwrap(),
+            None,
+            TunnelMode::Forward,
+        )
+        .unwrap();
+    assert!(
+        conn_a.connect(&target, None).await.is_ok(),
+        "SNI alpha.example.com must select cert A"
+    );
+
+    // 2. Connect with SNI api.beta.example.com trusting cert_b
+    let ep_b = EndpointConfig::Detailed {
+        url: format!("wss://127.0.0.1:{}/tunnel", server_port),
+        dns: None,
+        dialer: None,
+        tls: Some(TlsConfig {
+            server_name: Some("api.beta.example.com".to_string()),
+            ca_certificate: Some(cert_b_path),
+            ..Default::default()
+        }),
+        http_headers: None,
+    };
+    let conn_b = registry
+        .create_connector(
+            &EndpointContext::build(&ep_b, &app_cfg).unwrap(),
+            None,
+            TunnelMode::Forward,
+        )
+        .unwrap();
+    assert!(
+        conn_b.connect(&target, None).await.is_ok(),
+        "SNI api.beta.example.com must select wildcard cert B"
+    );
+
+    // 3. Unknown SNI must be rejected under strict_sni: true
+    let ep_unknown = EndpointConfig::Detailed {
+        url: format!("wss://127.0.0.1:{}/tunnel", server_port),
+        dns: None,
+        dialer: None,
+        tls: Some(TlsConfig {
+            server_name: Some("unknown.example.com".to_string()),
+            ca_certificate: Some(cert_a_path),
+            ..Default::default()
+        }),
+        http_headers: None,
+    };
+    let conn_unknown = registry
+        .create_connector(
+            &EndpointContext::build(&ep_unknown, &app_cfg).unwrap(),
+            None,
+            TunnelMode::Forward,
+        )
+        .unwrap();
+    assert!(
+        conn_unknown.connect(&target, None).await.is_err(),
+        "strict_sni must reject unknown SNI"
+    );
+
+    cancel_token.cancel();
+    let _ = server_handle.await;
 }

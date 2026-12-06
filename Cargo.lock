@@ -532,6 +532,7 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "windows-sys 0.101.0",
+ "x509-parser",
 ]
 
 [[package]]

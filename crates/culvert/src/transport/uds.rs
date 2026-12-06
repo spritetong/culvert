@@ -87,18 +87,6 @@ impl TransportDriver for UdsTransportDriver {
         cancel: CancellationToken,
     ) -> Result<Box<dyn TransportListener>, TunnelError> {
         let is_wss = socket_path.starts_with("wss+unix://");
-        let cert_str = tls
-            .and_then(|t| t.certificate.as_ref())
-            .and_then(|p| p.to_str());
-        let key_str = tls.and_then(|t| t.key.as_ref()).and_then(|p| p.to_str());
-        let client_ca_str = tls
-            .and_then(|t| t.effective_client_ca_certificate())
-            .and_then(|p| p.to_str());
-        let client_auth = tls.map(|t| t.effective_client_auth());
-        let (min_v, max_v) = match tls {
-            Some(t) => (t.min_version.as_deref(), t.max_version.as_deref()),
-            None => (None, None),
-        };
         let alpn = tls.and_then(|t| t.alpn.as_ref()).and_then(|list| {
             let filtered: Vec<Vec<u8>> = list
                 .iter()
@@ -113,15 +101,10 @@ impl TransportDriver for UdsTransportDriver {
         });
 
         let tls_acceptor = if is_wss {
-            let server_rustls = TlsConfigBuilder::build_dynamic_server_config(
+            let server_rustls = TlsConfigBuilder::build_dynamic_server_config_from_tls(
                 &crate::cert::CertManager::new(),
-                cert_str,
-                key_str,
-                client_ca_str,
-                client_auth,
+                tls,
                 alpn,
-                min_v,
-                max_v,
                 cancel.clone(),
             )?;
             Some(TlsAcceptor::from(Arc::new(server_rustls)))

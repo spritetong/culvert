@@ -132,8 +132,14 @@ async fn test_server_dynamic_cert_hot_reload() {
         listen: vec![format!("wss://127.0.0.1:{}/tunnel", server_port)],
         token: Some(auth_token.to_string()),
         default_target: None,
-        certificate: Some(pki.server_cert_path.to_str().unwrap().to_string()),
-        key: Some(pki.server_key_path.to_str().unwrap().to_string()),
+        tls: Some(TlsConfig {
+            certificates: Some(vec![culvert::config::model::ServerCertConfig {
+                certificate: pki.server_cert_path.clone(),
+                key: pki.server_key_path.clone(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -279,10 +285,16 @@ async fn test_server_dynamic_client_ca_hot_reload() {
         listen: vec![format!("wss://127.0.0.1:{}/tunnel", server_port)],
         token: Some(auth_token.to_string()),
         default_target: None,
-        certificate: Some(pki.server_cert_path.to_str().unwrap().to_string()),
-        key: Some(pki.server_key_path.to_str().unwrap().to_string()),
-        client_ca_certificate: Some(client_ca_path.to_str().unwrap().to_string()),
-        client_auth: Some(culvert::config::model::ClientAuthMode::Required),
+        tls: Some(TlsConfig {
+            certificates: Some(vec![culvert::config::model::ServerCertConfig {
+                certificate: pki.server_cert_path.clone(),
+                key: pki.server_key_path.clone(),
+                ..Default::default()
+            }]),
+            client_ca_certificate: Some(client_ca_path.clone()),
+            client_auth: Some(culvert::config::model::ClientAuthMode::Required),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -401,10 +413,16 @@ async fn test_optional_client_auth_allows_anonymous_client() {
     let server_config = ServerConfig {
         listen: vec![format!("wss://127.0.0.1:{}/tunnel", server_port)],
         token: Some(auth_token.to_string()),
-        certificate: Some(pki.server_cert_path.to_str().unwrap().to_string()),
-        key: Some(pki.server_key_path.to_str().unwrap().to_string()),
-        client_ca_certificate: Some(pki.ca_cert_path.to_str().unwrap().to_string()),
-        client_auth: Some(ClientAuthMode::Optional),
+        tls: Some(TlsConfig {
+            certificates: Some(vec![culvert::config::model::ServerCertConfig {
+                certificate: pki.server_cert_path.clone(),
+                key: pki.server_key_path.clone(),
+                ..Default::default()
+            }]),
+            client_ca_certificate: Some(pki.ca_cert_path.clone()),
+            client_auth: Some(ClientAuthMode::Optional),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 

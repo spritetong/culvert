@@ -369,9 +369,9 @@ dialer:
 tls:
   server_name: "tunnel.example.com"  # 强制覆盖 SNI 域名
   insecure: false                    # 是否跳过服务端证书校验 (开发测试使用)
-  ca_certificate: "/path/to/ca.pem"  # 自定义受信任 CA 证书
-  client_certificate: "/path/to/client.pem" # mTLS 客户端证书
-  client_key: "/path/to/client.key"         # mTLS 客户端私钥
+  ca_certificate: "/path/to/ca.pem"  # 自定义受信任 CA 证书 (支持自动热更新)
+  client_certificate: "/path/to/client.pem" # mTLS 客户端证书 (支持自动热更新)
+  client_key: "/path/to/client.key"         # mTLS 客户端私钥 (支持自动热更新)
   min_version: "1.3"                 # 允许的最低 TLS 版本 (1.2 或 1.3)
   max_version: "1.3"                 # 允许的最高 TLS 版本 (1.2 或 1.3)
 ```
@@ -391,8 +391,17 @@ server:
   heartbeat_interval: "15s"          # 服务端连接心跳保活间隔
   idle_timeout: "30s"                # 服务端连接空闲超时 (须大于 heartbeat_interval)
   udp_idle_timeout: "30s"            # 服务端侧 UDP NAT 会话空闲超时 (默认 30s)
-  # certificate: "/path/to/cert.pem" # TLS 证书路径 (若未提供且协议需要，将自动生成自签名证书)
-  # key: "/path/to/key.pem"          # TLS 私钥路径
+  # tls:                             # 可选：若未提供且协议需要，将自动生成自签名证书
+  #   certificates:                  # 支持多证书 SNI 选择与零停机热更新
+  #     - certificate: "/path/to/a.example.com.crt"
+  #       key: "/path/to/a.example.com.key"
+  #       # server_names: ["a.example.com", "*.a.example.com"] # 可选：省略时自动从 SAN 提取
+  #       # default: true                                      # 可选：SNI 缺失或未匹配时的兜底证书
+  #     - certificate: "/path/to/b.example.com.crt"
+  #       key: "/path/to/b.example.com.key"
+  #   strict_sni: false              # 设为 true 时拒绝未匹配或缺失 SNI 的握手 (默认 false)
+  #   client_ca_certificate: "/path/to/client-ca.crt" # mTLS 客户端 CA 证书 (支持自动热更新)
+  #   client_auth: "required"        # none | optional | required
 ```
 
 ---

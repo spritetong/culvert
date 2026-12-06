@@ -426,18 +426,26 @@ The server caps `auth_len` at 1024 bytes and `meta_len` at 65536 bytes.
   `socks5`, and `socks5h` proxies. It resolves only the proxy host locally;
   the destination hostname is passed to the proxy, preventing DNS leaks.
 
-### 5.7 Certificate hot reload
+### 5.7 Certificate hot reload and SNI
 
-- `cert::reader` centralizes PEM parsing and validates key/certificate pairing.
-- `cert::watcher` captures filesystem events via `notify` and debounces them in
-  an async loop so multi-file updates are treated as one event.
-- `cert::manager` stages and validates updates, then atomically commits new
-  `Arc<CertifiedKey>` / `Arc<RootCertStore>` values. Invalid files never disrupt
-  live traffic.
-- `cert::resolver` implements `DynamicCertResolver` and
-  `DynamicClientCertVerifier`; handshakes read the current in-memory value with
-  no disk I/O and no listener restart.
-- `cert::events` broadcasts `ReloadSuccess` / `ReloadFailed` to subscribers.
+- `cert::reader` (`CertReader`) provides pure byte-slice PEM parsing, validates
+  key/certificate pairing, and extracts DNS SAN entries via `x509-parser`.
+- `cert::watcher` (`FileWatcher`) is format-agnostic: it deduplicates watched
+  file paths and parent directories, defers OS watching until `start()`,
+  schedules a delayed post-start full refresh, supports dynamic path additions
+  for on-demand client connectors, reads each modified file once into raw
+  bytes after debouncing, and fans out bytes to registered callbacks.
+- `cert::manager` (`CertManager`) is a process-wide singleton (`OnceLock`) that
+  performs initial synchronous loading, registers `Weak` reload callbacks with
+  `FileWatcher`, validates incoming bytes, and atomically commits updated
+  `Arc<CertifiedKey>`, `ClientCertVerifier`, or `ServerCertVerifier` instances.
+- `cert::resolver` implements `DynamicCertResolver` (with SNI routing across
+  exact, single-label wildcard, and default/strict modes),
+  `DynamicClientCertVerifier`, `DynamicClientCertResolver`, and
+  `DynamicServerCertVerifier`; handshakes read in-memory state with no disk I/O
+  and no listener or tunnel restart.
+- `cert::events` broadcasts server/client certificate and CA reload outcomes to
+  subscribers.
 
 ### 5.8 Frontend and platform primitives
 

@@ -56,8 +56,6 @@ async fn test_e2e_server_uds_url_and_mappings() {
             token: Some("secret123".to_string()),
             default_target: None,
             tls: None,
-            certificate: None,
-            key: None,
             ..Default::default()
         }),
         tunnels: vec![TunnelConfig {
@@ -150,8 +148,6 @@ async fn test_e2e_reverse_mapping_uds() {
             token: Some("rev_secret".to_string()),
             default_target: None,
             tls: None,
-            certificate: None,
-            key: None,
             ..Default::default()
         }),
         tunnels: vec![TunnelConfig {
@@ -253,8 +249,6 @@ async fn test_e2e_server_ws_unix_with_query_path() {
             token: Some("token123".to_string()),
             default_target: None,
             tls: None,
-            certificate: None,
-            key: None,
             ..Default::default()
         }),
         tunnels: vec![TunnelConfig {

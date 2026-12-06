@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use ahash::AHashMap;
 use parking_lot::RwLock;
 use rustls::client::ResolvesClientCert;
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
@@ -16,28 +17,146 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
+use super::reader::CertReader;
+
+struct CertSlot {
+    key: Arc<CertifiedKey>,
+    explicit_names: Option<Vec<String>>,
+    is_default: bool,
+}
+
+struct CertRoutingTable {
+    slots: Vec<CertSlot>,
+    exact: AHashMap<String, usize>,
+    wildcards: Vec<(String, usize)>,
+    default_idx: Option<usize>,
+    strict_sni: bool,
+}
+
+impl CertRoutingTable {
+    fn from_slots(slots: Vec<CertSlot>, strict_sni: bool) -> Self {
+        let mut table = Self {
+            slots,
+            exact: AHashMap::new(),
+            wildcards: Vec::new(),
+            default_idx: None,
+            strict_sni,
+        };
+        table.rebuild_index();
+        table
+    }
+
+    fn rebuild_index(&mut self) {
+        self.exact.clear();
+        self.wildcards.clear();
+        let mut explicit_default = None;
+
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.is_default && explicit_default.is_none() {
+                explicit_default = Some(idx);
+            }
+            let names = match &slot.explicit_names {
+                Some(explicit) => explicit.clone(),
+                None => slot
+                    .key
+                    .cert
+                    .first()
+                    .map(CertReader::extract_san_names)
+                    .unwrap_or_default(),
+            };
+            for raw in names {
+                let name = raw.trim().to_ascii_lowercase();
+                if let Some(suffix) = name.strip_prefix("*.") {
+                    if !suffix.is_empty() {
+                        let dot_suffix = format!(".{suffix}");
+                        if !self.wildcards.iter().any(|(w, _)| w == &dot_suffix) {
+                            self.wildcards.push((dot_suffix, idx));
+                        }
+                    }
+                } else if !name.is_empty() {
+                    self.exact.entry(name).or_insert(idx);
+                }
+            }
+        }
+
+        self.default_idx = if self.strict_sni {
+            None
+        } else {
+            explicit_default.or_else(|| (!self.slots.is_empty()).then_some(0))
+        };
+    }
+
+    fn resolve_name(&self, server_name: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        if let Some(raw) = server_name {
+            let sni = raw.to_ascii_lowercase();
+            if let Some(&idx) = self.exact.get(&sni) {
+                return self.slots.get(idx).map(|s| Arc::clone(&s.key));
+            }
+            for (dot_suffix, idx) in &self.wildcards {
+                if sni.len() > dot_suffix.len()
+                    && sni.ends_with(dot_suffix.as_str())
+                    && !sni[..sni.len() - dot_suffix.len()].contains('.')
+                {
+                    return self.slots.get(*idx).map(|s| Arc::clone(&s.key));
+                }
+            }
+        }
+        self.default_idx
+            .and_then(|idx| self.slots.get(idx))
+            .map(|s| Arc::clone(&s.key))
+    }
+}
+
 /// Dynamic certificate resolver implementing `rustls::server::ResolvesServerCert`.
-/// Allows zero-downtime atomic updates of active TLS certificates during runtime.
+/// Supports SNI-based multi-certificate selection and zero-downtime atomic hot-reloading.
 pub struct DynamicCertResolver {
-    current: RwLock<Arc<CertifiedKey>>,
+    table: RwLock<CertRoutingTable>,
 }
 
 impl DynamicCertResolver {
-    /// Creates a new dynamic resolver with an initial `CertifiedKey`.
+    /// Creates a single-certificate dynamic resolver with an initial `CertifiedKey`.
     pub fn new(initial: Arc<CertifiedKey>) -> Self {
+        Self::new_sni(vec![(initial, None, true)], false)
+    }
+
+    /// Creates a multi-certificate SNI-aware dynamic resolver.
+    /// Each entry is `(key, optional_explicit_server_names, is_default)`.
+    pub fn new_sni(
+        entries: Vec<(Arc<CertifiedKey>, Option<Vec<String>>, bool)>,
+        strict_sni: bool,
+    ) -> Self {
+        let slots = entries
+            .into_iter()
+            .map(|(key, explicit_names, is_default)| CertSlot {
+                key,
+                explicit_names,
+                is_default,
+            })
+            .collect();
         Self {
-            current: RwLock::new(initial),
+            table: RwLock::new(CertRoutingTable::from_slots(slots, strict_sni)),
         }
     }
 
-    /// Atomically updates the active certificate key pair.
+    /// Atomically updates the primary (slot 0) certificate key pair.
     pub fn update(&self, new_key: Arc<CertifiedKey>) {
-        *self.current.write() = new_key;
+        self.update_slot(0, new_key);
     }
 
-    /// Returns a clone of the currently active `CertifiedKey`.
+    /// Atomically updates the certificate key pair at `slot_idx` and refreshes SNI routes.
+    pub fn update_slot(&self, slot_idx: usize, new_key: Arc<CertifiedKey>) {
+        let mut guard = self.table.write();
+        if let Some(slot) = guard.slots.get_mut(slot_idx) {
+            slot.key = new_key;
+            guard.rebuild_index();
+        }
+    }
+
+    /// Returns a clone of the primary (or default) `CertifiedKey`.
     pub fn current(&self) -> Arc<CertifiedKey> {
-        self.current.read().clone()
+        let guard = self.table.read();
+        let idx = guard.default_idx.unwrap_or(0);
+        guard.slots[idx].key.clone()
     }
 }
 
@@ -48,8 +167,8 @@ impl std::fmt::Debug for DynamicCertResolver {
 }
 
 impl ResolvesServerCert for DynamicCertResolver {
-    fn resolve(&self, _client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
-        Some(self.current())
+    fn resolve(&self, client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
+        self.table.read().resolve_name(client_hello.server_name())
     }
 }
 
@@ -307,5 +426,79 @@ mod tests {
             required.client_auth_mandatory(),
             "Required must require a client cert"
         );
+    }
+
+    fn make_key_with_sans(sans: &[&str]) -> Arc<CertifiedKey> {
+        let names: Vec<String> = sans.iter().map(|s| (*s).to_string()).collect();
+        let ck = rcgen::generate_simple_self_signed(names).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(ck.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
+        );
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der).unwrap();
+        Arc::new(CertifiedKey::new(vec![cert_der], signing_key))
+    }
+
+    #[test]
+    fn test_sni_routing_san_wildcard_default_and_strict() {
+        let key_a = make_key_with_sans(&["alpha.example.com"]);
+        let key_b = make_key_with_sans(&["*.beta.example.com"]);
+        let key_c = make_key_with_sans(&["gamma.example.com"]);
+
+        // Non-strict with explicit default on slot 1 (key_b)
+        let resolver = DynamicCertResolver::new_sni(
+            vec![
+                (Arc::clone(&key_a), None, false),
+                (Arc::clone(&key_b), None, true),
+                (
+                    Arc::clone(&key_c),
+                    Some(vec!["override.custom.io".to_string()]),
+                    false,
+                ),
+            ],
+            false,
+        );
+
+        let table = resolver.table.read();
+        // Exact match (case-insensitive)
+        assert_eq!(
+            table.resolve_name(Some("ALPHA.example.com")).unwrap().cert,
+            key_a.cert
+        );
+        // Wildcard single-label match
+        assert_eq!(
+            table.resolve_name(Some("api.beta.example.com")).unwrap().cert,
+            key_b.cert
+        );
+        // Explicit server_names override
+        assert_eq!(
+            table.resolve_name(Some("override.custom.io")).unwrap().cert,
+            key_c.cert
+        );
+        // Multi-label does not match *.beta.example.com; falls back to default (key_b)
+        assert_eq!(
+            table
+                .resolve_name(Some("deep.sub.beta.example.com"))
+                .unwrap()
+                .cert,
+            key_b.cert
+        );
+        // No SNI falls back to default (key_b)
+        assert_eq!(table.resolve_name(None).unwrap().cert, key_b.cert);
+        drop(table);
+
+        // Hot-reload slot 0 with a new SAN
+        let key_a2 = make_key_with_sans(&["delta.example.com"]);
+        resolver.update_slot(0, Arc::clone(&key_a2));
+        let table = resolver.table.read();
+        assert_eq!(
+            table.resolve_name(Some("delta.example.com")).unwrap().cert,
+            key_a2.cert
+        );
+        // Strict SNI mode rejects unknown and empty SNI
+        let strict = DynamicCertResolver::new_sni(vec![(Arc::clone(&key_a), None, true)], true);
+        let strict_table = strict.table.read();
+        assert!(strict_table.resolve_name(Some("unknown.host")).is_none());
+        assert!(strict_table.resolve_name(None).is_none());
     }
 }

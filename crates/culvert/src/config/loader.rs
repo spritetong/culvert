@@ -183,37 +183,6 @@ impl ConfigLoader {
                 })?;
             }
 
-            // Server cert/key pairing validation
-            match (&server.certificate, &server.key) {
-                (Some(c), Some(k)) => {
-                    Self::validate_pem_certs(Path::new(c), "server certificate", "server")?;
-                    Self::validate_pem_private_key(Path::new(k), "server private key", "server")?;
-                    crate::cert::CertReader::read_server_credentials(Path::new(c), Path::new(k))
-                        .map_err(|e| {
-                            TunnelError::Config(format!(
-                                "server: certificate and key pairing error: {}",
-                                e
-                            ))
-                        })?;
-                }
-                (Some(_), None) => {
-                    return Err(TunnelError::Config(
-                        "server.certificate is provided but server.key is missing. Both must be provided together.".to_string(),
-                    ));
-                }
-                (None, Some(_)) => {
-                    return Err(TunnelError::Config(
-                        "server.key is provided but server.certificate is missing. Both must be provided together.".to_string(),
-                    ));
-                }
-                (None, None) => {}
-            }
-
-            // Server client CA cert validation
-            if let Some(ref ca) = server.client_ca_certificate {
-                Self::validate_pem_certs(Path::new(ca), "server client CA certificate", "server")?;
-            }
-
             if let Some(ref tls) = server.tls {
                 Self::validate_tls_config(tls, "server.tls")?;
             }
@@ -240,19 +209,12 @@ impl ConfigLoader {
                     "wss" | "h3" | "quic" | "https" | "wss+unix"
                 )
             });
-            let has_server_certs = server.certificate.is_some()
-                || server.key.is_some()
-                || server.client_ca_certificate.is_some()
-                || server
-                    .client_auth
-                    .is_some_and(|m| m != crate::config::model::ClientAuthMode::None)
-                || server.tls.as_ref().is_some_and(|t| {
-                    t.certificate.is_some()
-                        || t.key.is_some()
-                        || t.client_ca_certificate.is_some()
-                        || t.client_auth
-                            .is_some_and(|m| m != crate::config::model::ClientAuthMode::None)
-                });
+            let has_server_certs = server.tls.as_ref().is_some_and(|t| {
+                t.certificates.as_ref().is_some_and(|c| !c.is_empty())
+                    || t.client_ca_certificate.is_some()
+                    || t.client_auth
+                        .is_some_and(|m| m != crate::config::model::ClientAuthMode::None)
+            });
             if !any_tls_listener && has_server_certs {
                 return Err(TunnelError::Config(
                     "Server is configured with TLS certificates or client authentication, but all server.listen URLs use plaintext schemes ('ws://' or 'ws+unix://'). Use a TLS scheme ('wss://', 'h3://', 'wss+unix://') or remove certificate settings.".to_string(),
@@ -649,25 +611,37 @@ impl ConfigLoader {
             tls.max_version.as_deref(),
         )?;
 
-        // Server cert/key pairing validation
-        match (&tls.certificate, &tls.key) {
-            (Some(c), Some(k)) => {
-                Self::validate_pem_certs(c, "server certificate", context)?;
-                Self::validate_pem_private_key(k, "server private key", context)?;
+        // Server certificates validation (SNI / multi-cert)
+        if let Some(ref certs) = tls.certificates {
+            let mut default_count = 0usize;
+            for (idx, entry) in certs.iter().enumerate() {
+                if entry.default {
+                    default_count += 1;
+                }
+                Self::validate_pem_certs(&entry.certificate, "server certificate", context)?;
+                Self::validate_pem_private_key(&entry.key, "server private key", context)?;
+                crate::cert::CertReader::read_server_credentials(&entry.certificate, &entry.key)
+                    .map_err(|e| {
+                        TunnelError::Config(format!(
+                            "{}.certificates[{}]: certificate and key pairing error: {}",
+                            context, idx, e
+                        ))
+                    })?;
+                if let Some(ref names) = entry.server_names
+                    && names.iter().any(|n| n.trim().is_empty())
+                {
+                    return Err(TunnelError::Config(format!(
+                        "{}.certificates[{}]: 'server_names' must not contain empty strings.",
+                        context, idx
+                    )));
+                }
             }
-            (Some(_), None) => {
+            if default_count > 1 {
                 return Err(TunnelError::Config(format!(
-                    "{}: 'certificate' is provided but 'key' is missing. Both must be provided together.",
+                    "{}.certificates: at most one certificate entry may set 'default: true'.",
                     context
                 )));
             }
-            (None, Some(_)) => {
-                return Err(TunnelError::Config(format!(
-                    "{}: 'key' is provided but 'certificate' is missing. Both must be provided together.",
-                    context
-                )));
-            }
-            (None, None) => {}
         }
 
         // Client mTLS cert/key pairing validation
@@ -1705,10 +1679,12 @@ tunnels:
             r#"
 server:
   listen: "wss://0.0.0.0:8443/tunnel"
-  certificate: "{cert_str}"
-  key: "{key_str}"
-  client_ca_certificate: "{ca_str}"
-  client_auth: "required"
+  tls:
+    certificates:
+      - certificate: "{cert_str}"
+        key: "{key_str}"
+    client_ca_certificate: "{ca_str}"
+    client_auth: "required"
 "#
         );
         assert!(ConfigLoader::from_yaml_str(&valid_yaml).is_ok());
@@ -1718,9 +1694,11 @@ server:
             r#"
 server:
   listen: "wss://0.0.0.0:8443/tunnel"
-  certificate: "{cert_str}"
-  key: "{key_str}"
-  client_auth: "required"
+  tls:
+    certificates:
+      - certificate: "{cert_str}"
+        key: "{key_str}"
+    client_auth: "required"
 "#
         );
         let err = ConfigLoader::from_yaml_str(&missing_ca_yaml).unwrap_err();
@@ -1731,7 +1709,8 @@ server:
             r#"
 server:
   listen: "ws://0.0.0.0:8080/tunnel"
-  client_ca_certificate: "{ca_str}"
+  tls:
+    client_ca_certificate: "{ca_str}"
 "#
         );
         let err_plain = ConfigLoader::from_yaml_str(&plaintext_ca_yaml).unwrap_err();

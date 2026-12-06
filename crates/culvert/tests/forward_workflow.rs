@@ -612,8 +612,11 @@ async fn forward_runner_real_h3_concurrent_streams_and_quic_shutdown() {
             token: Some(auth_token.to_string()),
             default_target: None,
             tls: Some(TlsConfig {
-                certificate: Some(cert_path),
-                key: Some(key_path),
+                certificates: Some(vec![culvert::config::model::ServerCertConfig {
+                    certificate: cert_path,
+                    key: key_path,
+                    ..Default::default()
+                }]),
                 ..Default::default()
             }),
             ..Default::default()
